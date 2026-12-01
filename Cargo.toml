@@ -7,6 +7,10 @@ edition = "2024"
 version = "0.1.0"
 license = "MIT"
 
+# Release binaries ship without symbols (the Windows app was 58 MB with them).
+[profile.release]
+strip = true
+
 [workspace.dependencies]
 anyhow = "1.0"
 # Rune is pre-release: pin one `dev` rev and use the same rev on every patch below

@@ -1,60 +1,234 @@
 # Choral Chambers
 
-Roteador de áudio por aplicativo. Cada app tocando som vira uma caixa que você
-arrasta para uma de até 4 saídas (fone, monitor, caixas…), cada uma com seu
-volume. Feito em Rust com UI em [Rune](https://github.com/anomalyco/rune).
+**Escolha em qual saída de áudio cada aplicativo toca: arraste o app até a saída e pronto.**
 
-Visual: um salão de pedra à luz de vela, com carvão quente, latão e
-pergaminho, painéis arqueados e serifa nos nomes. É uma inspiração sutil e
-original, sem arte, logotipo ou ornamento do jogo.
+*Per-app audio routing for Windows and Linux: drag each app to one of up to four outputs. UI in Portuguese.*
 
-## Rodar
+![Choral Chambers: fontes à esquerda e três saídas com apps](docs/demo.png)
 
-```sh
-cargo run -p choral-chambers                      # a janela, com o áudio real
-cargo run -p choral-chambers -- --snap demo.png --scene demo --settle   # PNG headless com dados falsos
-cargo test --workspace
-```
+Spotify nas caixas, Discord no fone, o jogo no monitor HDMI: cada app que está
+tocando som vira uma caixinha que você arrasta para uma das até **quatro
+saídas**, cada uma com o seu dispositivo e o seu volume. O Choral Chambers
+lembra das escolhas, então quando o app reabre ele volta sozinho para a saída
+dele.
 
-Cenas headless: `demo`, `dragging`, `empty`.
+Feito em Rust, com a interface em [Rune](https://github.com/anomalyco/rune).
 
-Preferências (saídas, volumes e quais apps vão para cada saída) ficam em
-`%APPDATA%\choral-chambers\settings.json` no Windows e em
-`~/.config/choral-chambers/settings.json` no Linux. Quando um app reabre, ele
-volta sozinho para a saída dele.
+## Recursos
 
-## Crates
+- **Arrastar e soltar:** solte um app numa saída para mandar o som dele para lá.
+  Solte de volta em *Fontes* para devolvê-lo à saída padrão do sistema.
+- **Até 4 saídas**, cada uma ligada a um dispositivo. Duas saídas nunca usam o
+  mesmo dispositivo.
+- **Volume por saída:** o slider ajusta todos os apps daquela saída, sem mexer
+  no volume do dispositivo nem nos apps de fora dela.
+- **Memória:** saídas, volumes e quais apps vão para cada uma são salvos e
+  reaplicados quando o app volta a tocar.
+- **Menu de clique direito** em cada app ("Saída II · Monitor (HDMI)",
+  "Tirar da saída"), para quem prefere não arrastar.
+- **Windows e Linux** com o mesmo comportamento.
 
-- `chambers-audio`: backends de áudio atrás de uma trait comum.
-- `chambers-cli`: a CLI `chambers` (`list`, `route`, `gain`, `reset`) para testar o roteamento.
-- `choral-chambers`: o app (Rune). `model.rs` tem as regras, `view.rs` a UI,
-  `worker.rs` a thread de áudio, `theme.rs` o visual e `demo.rs` os dados falsos.
+![Arrastando o Firefox para a Saída II](docs/dragging.png)
 
-## Modelo (igual nos dois sistemas)
+## Download
 
-- **Fonte** = app tocando áudio, agrupado por executável/nome do app.
-- **Saída** = um dispositivo físico. Rotear = mandar todos os fluxos do app
-  para ele. Duas saídas nunca usam o mesmo dispositivo.
-- **Volume da saída** = ganho aplicado em cada app dentro dela (não no
-  dispositivo, para não afetar apps fora da coluna).
+Baixe a versão mais recente em
+[**Releases**](https://github.com/SamHavocH/choral-chambers/releases):
+
+| Arquivo | O que é |
+|---|---|
+| `choral-chambers.exe` | O app (Windows 10 21H2+ ou Windows 11, 64 bits). Não precisa instalar: é só abrir. |
+| `chambers.exe` | A ferramenta de linha de comando (veja [CLI](#cli)). |
+
+O executável não é assinado, então o Windows SmartScreen pode avisar na primeira
+vez. Para abrir, clique em *Mais informações* e depois em *Executar assim mesmo*.
+
+No Linux, compile a partir do código (veja [Compilar](#compilar)).
+
+> **v0.1.0 é um pré-lançamento.** O roteamento foi testado no Linux (PipeWire),
+> mas no Windows ainda não foi testado em máquina real; só compila. Se algo
+> falhar, [abra uma issue](https://github.com/SamHavocH/choral-chambers/issues)
+> com a versão do Windows e a mensagem de erro.
+
+## Requisitos
+
+- **Windows:** Windows 10 versão 21H2 ou mais nova, ou Windows 11.
+- **Linux:** PipeWire com WirePlumber (o padrão nas distribuições atuais), em
+  Wayland ou X11.
+- **macOS:** não suportado.
+
+## Como usar
+
+1. Abra o Choral Chambers com algum app tocando som. Ele aparece em **Fontes**.
+2. Na **Saída I**, escolha o dispositivo no menu (por exemplo, *Fone USB*).
+3. Arraste o app de *Fontes* para a *Saída I*. O som dele passa a sair ali.
+4. Clique em **Nova saída** para criar mais saídas, até quatro.
+5. Use o slider de cada saída para ajustar o volume de todos os apps dela.
+6. Para devolver um app ao normal, arraste-o de volta para *Fontes* ou use
+   *Tirar da saída* no clique direito.
+
+Remover uma saída (o **×** no canto) devolve os apps dela à saída padrão.
+
+Se o dispositivo de uma saída for desconectado (um fone Bluetooth, por
+exemplo), a saída mostra *Dispositivo desconectado*. Os apps dela voltam ao
+dispositivo assim que ele reaparece.
+
+### Preferências
+
+Ficam salvas em:
+
+- Windows: `%APPDATA%\choral-chambers\settings.json`
+- Linux: `~/.config/choral-chambers/settings.json`
+
+Apagar o arquivo faz o app começar do zero.
+
+### Desfazer tudo no Windows
+
+O próprio Windows guarda a saída escolhida para cada app, e ela continua valendo
+mesmo com o Choral Chambers fechado. Para desfazer:
+
+- tire o app da saída no Choral Chambers (arrastando de volta para *Fontes*), ou
+- vá em **Configurações → Sistema → Som → Mixer de volume** e clique em
+  **Redefinir** para voltar todos os apps ao padrão.
+
+## Como funciona
+
+O modelo é o mesmo nos dois sistemas:
+
+- uma **fonte** é um app tocando áudio, agrupado pelo executável;
+- uma **saída** é um dispositivo físico, e rotear manda todos os fluxos do app
+  para ele;
+- o **volume da saída** é um ganho aplicado em cada app dentro dela.
 
 | | Windows | Linux (PipeWire) |
 |---|---|---|
-| fontes | `IAudioSessionManager2` | registry, `Stream/Output/Audio` |
-| saídas | `IMMDeviceEnumerator` | registry, `Audio/Sink` |
-| rotear | `IAudioPolicyConfig` (não documentada) | metadata `target.object` |
-| ganho | `ISimpleAudioVolume` | `Props:volume` do nó do fluxo |
+| Listar apps | `IAudioSessionManager2` | registry, nós `Stream/Output/Audio` |
+| Listar saídas | `IMMDeviceEnumerator` | registry, nós `Audio/Sink` |
+| Rotear | `IAudioPolicyConfig` (API não documentada, a mesma de *Volume do app e preferências de dispositivo*) | metadata `target.object` (o que `pactl move-sink-input` faz) |
+| Volume | `ISimpleAudioVolume` em cada sessão | `Props:volume` do nó do fluxo |
 
-## Status
+No Linux, o volume da saída usa `Props:volume`, que se multiplica com o volume
+por canal do pavucontrol em vez de brigar com ele.
 
-- **Linux:** roteamento testado no PipeWire 1.6.12; UI testada headless
-  (arrastar e soltar de ponta a ponta, limite de 4 saídas).
-- **Windows:** `chambers-audio` compila para `x86_64-pc-windows-gnu`, mas ainda
-  não foi executado. Para checar a UI inteira a partir do Linux, faltam os
-  headers do mingw-w64 (`sudo pacman -S mingw-w64-gcc`); ou rode
-  `cargo run -p choral-chambers` direto no Windows 10 21H2+/11.
-  O Windows grava a saída escolhida por app; tirar o app da saída desfaz isso.
+### Limitações conhecidas
 
-## Fonte
+- **Windows:** o roteamento por app usa uma API não documentada que a Microsoft
+  pode mudar. Se não estiver disponível, o app avisa "per-app routing is not
+  available on this Windows build".
+- **Alguns apps só trocam de dispositivo quando reiniciam o áudio**, como certos
+  jogos. Navegadores, Discord e Spotify costumam trocar na hora.
+- **Só reprodução:** microfones e entradas não entram.
+- **Uma saída por app:** mandar o mesmo app para duas saídas ao mesmo tempo
+  ainda não é possível.
+- **Volume só por saída**, não por app (decisão de projeto).
+- A interface está em português.
 
-Cormorant Garamond, SIL Open Font License 1.1 (`crates/choral-chambers/assets/fonts/OFL.txt`).
+## CLI
+
+O `chambers` faz o mesmo roteamento pelo terminal, útil para testar ou para
+scripts. Apps e saídas podem ser dados pelo número da lista ou por um trecho do
+nome.
+
+```sh
+chambers list                  # saídas e apps tocando
+chambers route spotify hdmi    # manda o Spotify para a saída cujo nome contém "hdmi"
+chambers route 0 2             # pelo número da lista
+chambers gain spotify 40       # ganho do app em 40%
+chambers reset spotify         # devolve à saída padrão
+```
+
+## Compilar
+
+Precisa do Rust estável recente (edição 2024), instalado via
+[rustup](https://rustup.rs).
+
+```sh
+git clone https://github.com/SamHavocH/choral-chambers
+cd choral-chambers
+cargo run --release -p choral-chambers    # o app
+cargo run --release -p chambers-cli -- list
+```
+
+### Linux
+
+Instale os cabeçalhos do PipeWire, o clang (usado pelo bindgen) e as
+bibliotecas de janela do Rune:
+
+- Arch / CachyOS: `sudo pacman -S pipewire clang libxkbcommon wayland`
+- Debian / Ubuntu: `sudo apt install libpipewire-0.3-dev libspa-0.2-dev libclang-dev libxkbcommon-dev libwayland-dev`
+- Fedora: `sudo dnf install pipewire-devel clang-devel libxkbcommon-devel wayland-devel`
+
+### Windows
+
+Compila direto com o toolchain padrão do rustup (`x86_64-pc-windows-msvc`), que
+pede as Build Tools do Visual Studio.
+
+### Compilação cruzada para Windows a partir do Linux
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+sudo pacman -S mingw-w64-gcc        # ou o pacote mingw-w64 da sua distribuição
+cargo build --release --target x86_64-pc-windows-gnu -p choral-chambers -p chambers-cli
+# → target/x86_64-pc-windows-gnu/release/{choral-chambers,chambers}.exe
+```
+
+O `.exe` gerado não depende de DLLs do mingw.
+
+## Desenvolvimento
+
+```sh
+cargo test --workspace
+```
+
+Os testes cobrem as regras (arrastar para uma saída, devolver às fontes, limite
+de 4 saídas, dispositivos exclusivos, reaplicar regras quando um app reabre) e
+um arraste de ponta a ponta no runtime headless do Rune.
+
+O Rune renderiza a interface sem janela, com dados falsos, para conferir o
+visual:
+
+```sh
+cargo run -p choral-chambers -- --snap demo.png --scene demo --settle --scale 2
+```
+
+As cenas disponíveis são `demo`, `dragging` e `empty`.
+
+### Estrutura
+
+```
+crates/
+  chambers-audio/    trait AudioBackend + backends PipeWire (Linux) e Core Audio (Windows)
+  chambers-cli/      a CLI `chambers`
+  choral-chambers/   o app
+    src/model.rs     estado e regras (sem UI e sem áudio: testável)
+    src/view.rs      a interface em Rune
+    src/worker.rs    thread de áudio: aplica rotas e volumes, envia snapshots
+    src/theme.rs     paleta, tipografia e formas
+    src/demo.rs      dados falsos para cenas e testes
+```
+
+O Rune é pré-lançamento e está fixado numa revisão específica no `Cargo.toml`,
+junto com os patches que ele exige.
+
+## Roadmap
+
+- Testar e ajustar o roteamento no Windows em máquinas reais.
+- Ícone na bandeja e iniciar com o sistema.
+- Medidor de nível em cada saída.
+- Mandar um app para duas saídas ao mesmo tempo (Windows: captura de loopback
+  por processo).
+- Atualizar a lista por eventos do sistema em vez de a cada segundo.
+
+## Créditos
+
+- Interface feita com [Rune](https://github.com/anomalyco/rune), da Anomaly.
+- Fonte [Cormorant Garamond](https://github.com/CatharsisFonts/Cormorant), sob a
+  SIL Open Font License 1.1 (`crates/choral-chambers/assets/fonts/OFL.txt`).
+- O nome e o clima visual (pedra escura, latão e luz de vela) são uma homenagem
+  às Choral Chambers de *Hollow Knight: Silksong*. Este é um projeto de fã, sem
+  afiliação com a Team Cherry, e não usa nenhuma arte, logotipo ou outro
+  material do jogo.
+
+## Licença
+
+[MIT](LICENSE).
