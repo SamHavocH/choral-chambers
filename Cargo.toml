@@ -7,9 +7,12 @@ edition = "2024"
 version = "0.1.0"
 license = "MIT"
 
-# Release binaries ship without symbols (the Windows app was 58 MB with them).
+# Release binaries ship without symbols (the Windows app was 58 MB with them),
+# with whole-program LTO in one codegen unit so unused code across crates is dropped.
 [profile.release]
 strip = true
+lto = "fat"
+codegen-units = 1
 
 [workspace.dependencies]
 anyhow = "1.0"
