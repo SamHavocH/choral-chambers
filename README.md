@@ -45,7 +45,7 @@ vez. Para abrir, clique em *Mais informações* e depois em *Executar assim mesm
 
 No Linux, compile a partir do código (veja [Compilar](#compilar)).
 
-> **v0.1.0 é um pré-lançamento.** O roteamento foi testado no Linux (PipeWire),
+> **v0.1.0 é a primeira versão.** O roteamento foi testado no Linux (PipeWire),
 > mas no Windows ainda não foi testado em máquina real; só compila. Se algo
 > falhar, [abra uma issue](https://github.com/SamHavocH/choral-chambers/issues)
 > com a versão do Windows e a mensagem de erro.
