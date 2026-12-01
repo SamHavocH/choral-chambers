@@ -1,4 +1,4 @@
-//! Ramal audio backends: list playback apps and output devices, move an app
+//! Choral Chambers audio backends: list playback apps and output devices, move an app
 //! to a device, and set a per-app gain (used for per-output volume).
 //!
 //! The same model runs on every platform: an output lane is a hardware

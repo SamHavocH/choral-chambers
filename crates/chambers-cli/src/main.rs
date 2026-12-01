@@ -1,11 +1,11 @@
-//! `ramal` — spike CLI to validate per-app output routing before the UI.
+//! `chambers` — spike CLI to validate per-app output routing before the UI.
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use ramal_audio::{App, AudioBackend, Device};
+use chambers_audio::{App, AudioBackend, Device};
 
 #[derive(Parser)]
-#[command(name = "ramal", about = "Route each app's audio to an output device")]
+#[command(name = "chambers", about = "Route each app's audio to an output device")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -25,7 +25,7 @@ enum Cmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let mut audio = ramal_audio::open()?;
+    let mut audio = chambers_audio::open()?;
     match cli.cmd.unwrap_or(Cmd::List) {
         Cmd::List => list(audio.as_mut()),
         Cmd::Route { app, device } => {
@@ -85,7 +85,7 @@ fn pick<'a, T>(items: &'a [T], query: &str, what: &str, label: impl Fn(&T) -> [&
         .collect();
     match hits.as_slice() {
         [one] => Ok(one),
-        [] => bail!("no {what} matches {query:?} (see `ramal list`)"),
+        [] => bail!("no {what} matches {query:?} (see `chambers list`)"),
         many => bail!(
             "{query:?} matches {} {what}s: {} — be more specific or use the index",
             many.len(),

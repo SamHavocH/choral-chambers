@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ramal-audio", "crates/ramal-cli"]
+members = ["crates/chambers-audio", "crates/chambers-cli", "crates/choral-chambers"]
 
 [workspace.package]
 edition = "2024"
@@ -9,3 +9,17 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1.0"
+# Rune is pre-release: pin one `dev` rev and use the same rev on every patch below
+# (Cargo doesn't inherit Rune's own [patch.crates-io]). See Rune's README, "Depending on Rune".
+rune = { git = "https://github.com/anomalyco/rune", rev = "4e821938f7abb6c02ef7fe3de076a828bc4fc0c1" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "4e821938f7abb6c02ef7fe3de076a828bc4fc0c1", default-features = false }
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "4e821938f7abb6c02ef7fe3de076a828bc4fc0c1" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "4e821938f7abb6c02ef7fe3de076a828bc4fc0c1" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "4e821938f7abb6c02ef7fe3de076a828bc4fc0c1" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "4e821938f7abb6c02ef7fe3de076a828bc4fc0c1" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "4e821938f7abb6c02ef7fe3de076a828bc4fc0c1" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "4e821938f7abb6c02ef7fe3de076a828bc4fc0c1" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "4e821938f7abb6c02ef7fe3de076a828bc4fc0c1" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "4e821938f7abb6c02ef7fe3de076a828bc4fc0c1" }

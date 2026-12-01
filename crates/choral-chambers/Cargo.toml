@@ -1,0 +1,16 @@
+[package]
+name = "choral-chambers"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "choral-chambers"
+path = "src/main.rs"
+
+[dependencies]
+chambers-audio = { path = "../chambers-audio" }
+rune.workspace = true
+rune-kit.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

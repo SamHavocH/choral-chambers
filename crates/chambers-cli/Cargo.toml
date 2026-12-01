@@ -1,14 +1,14 @@
 [package]
-name = "ramal-cli"
+name = "chambers-cli"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "ramal"
+name = "chambers"
 path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
 clap = { version = "4.6", features = ["derive"] }
-ramal-audio = { path = "../ramal-audio" }
+chambers-audio = { path = "../chambers-audio" }
