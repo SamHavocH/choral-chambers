@@ -7,18 +7,30 @@
 //!   move-sink-input` does), so WirePlumber relinks the stream.
 //! - gain: the stream node's `Props:volume`, which multiplies with the
 //!   per-channel volumes other mixers (pavucontrol) set, so we don't fight them.
+//! - mirrors: one `libpipewire-module-loopback` per (stream, device), loaded in
+//!   this process. Its capture side targets the app's stream (WirePlumber links
+//!   the stream's output to it as well as to its own sink) and its playback side
+//!   targets the mirror device; the mirror's gain is the playback node's
+//!   `Props:volume`. They live as long as this process.
 
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
+    ffi::CString,
+    ptr::NonNull,
     rc::Rc,
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use pipewire as pw;
 use pw::{permissions::PermissionFlags, registry::GlobalObject, spa, types::ObjectType};
 
-use crate::{App, AudioBackend, Device};
+use crate::{App, AudioBackend, Device, Mirror};
+
+/// `node.name` prefix of the loopback nodes this backend makes, so they never
+/// show up as apps.
+const MIRROR_PREFIX: &str = "choral-chambers.mirror.";
 
 #[derive(Clone)]
 struct Global {
@@ -50,14 +62,30 @@ impl Global {
 type Globals = Rc<RefCell<BTreeMap<u32, Global>>>;
 type MetaProps = Rc<RefCell<HashMap<(u32, String), String>>>;
 
+/// A running loopback copying one stream to one device.
+struct Loopback {
+    module: NonNull<pw::sys::pw_impl_module>,
+    /// `node.name` of its playback node (where the mirror's gain goes).
+    play_name: String,
+    /// The gain last set on the playback node; `None` until its node showed up.
+    applied: Option<f32>,
+}
+
 pub struct PwBackend {
+    /// Mirrors wanted per app key.
+    want: HashMap<String, Vec<Mirror>>,
+    /// Running loopbacks by (stream node id, device node.name).
+    loops: HashMap<(u32, String), Loopback>,
+    next_loop: u32,
+    warnings: Vec<String>,
     // Field order is drop order: proxies and listeners before the core,
-    // the core before the context, the context before the loop.
+    // the core before the context, the context before the loop. Loopback
+    // modules are destroyed in `Drop`, before any of these.
     metadata: Option<(pw::metadata::Metadata, pw::metadata::MetadataListener)>,
     _reg_listener: pw::registry::Listener,
     registry: pw::registry::RegistryRc,
     core: pw::core::CoreRc,
-    _context: pw::context::ContextRc,
+    context: pw::context::ContextRc,
     mainloop: pw::main_loop::MainLoopRc,
     globals: Globals,
     meta_props: MetaProps,
@@ -99,11 +127,15 @@ impl PwBackend {
             .register();
 
         let mut this = Self {
+            want: HashMap::new(),
+            loops: HashMap::new(),
+            next_loop: 0,
+            warnings: Vec::new(),
             metadata: None,
             _reg_listener: reg_listener,
             registry,
             core,
-            _context: context,
+            context,
             mainloop,
             globals,
             meta_props: Rc::default(),
@@ -166,9 +198,14 @@ impl PwBackend {
         g.values().filter(|g| g.class() == Some("Audio/Sink")).cloned().collect()
     }
 
+    /// Apps' playback streams, without the loopbacks this backend made.
     fn streams(&self) -> Vec<Global> {
         let g = self.globals.borrow();
-        g.values().filter(|g| g.class() == Some("Stream/Output/Audio")).cloned().collect()
+        g.values()
+            .filter(|g| g.class() == Some("Stream/Output/Audio"))
+            .filter(|g| !g.prop("node.name").is_some_and(|n| n.starts_with(MIRROR_PREFIX)))
+            .cloned()
+            .collect()
     }
 
     fn streams_of(&self, app_key: &str) -> Result<Vec<Global>> {
@@ -187,6 +224,131 @@ impl PwBackend {
         let start = rest.find('"')? + 1;
         let end = start + rest[start..].find('"')?;
         Some(rest[start..end].to_owned())
+    }
+
+    /// Set `Props:volume` on each node (bound for the call; the roundtrip flushes it).
+    fn set_volume(&self, nodes: &[Global], gain: f32) -> Result<()> {
+        let value = spa::pod::Value::Object(spa::pod::Object {
+            type_: spa::sys::SPA_TYPE_OBJECT_Props,
+            id: spa::sys::SPA_PARAM_Props,
+            properties: vec![spa::pod::Property {
+                key: spa::sys::SPA_PROP_volume,
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Float(gain.clamp(0.0, 1.0)),
+            }],
+        });
+        let bytes = spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &value)
+            .map_err(|e| anyhow!("building volume pod: {e:?}"))?
+            .0
+            .into_inner();
+        let pod = spa::pod::Pod::from_bytes(&bytes).ok_or_else(|| anyhow!("invalid volume pod"))?;
+        // Keep proxies alive until the roundtrip has flushed the calls.
+        let mut bound = Vec::new();
+        for n in nodes {
+            let node: pw::node::Node = self.registry.bind(&n.as_object())?;
+            node.set_param(spa::param::ParamType::Props, 0, pod);
+            bound.push(node);
+        }
+        self.roundtrip()
+    }
+
+    /// Make the running loopbacks match `want` for the streams playing now.
+    fn reconcile_mirrors(&mut self) -> Result<()> {
+        let sinks: HashMap<String, Global> = self
+            .sinks()
+            .into_iter()
+            .filter_map(|g| Some((g.prop("node.name")?.to_owned(), g)))
+            .collect();
+        // (stream id, device) → (stream serial, gain)
+        let mut wanted: HashMap<(u32, String), (String, f32)> = HashMap::new();
+        for s in self.streams() {
+            let Some(mirrors) = self.want.get(&app_key_of(&s)) else { continue };
+            let Some(serial) = s.prop("object.serial") else { continue };
+            for m in mirrors.iter().filter(|m| sinks.contains_key(&m.device)) {
+                wanted.insert((s.id, m.device.clone()), (serial.to_owned(), m.gain));
+            }
+        }
+
+        let stale: Vec<_> = self.loops.keys().filter(|k| !wanted.contains_key(*k)).cloned().collect();
+        for k in stale {
+            if let Some(l) = self.loops.remove(&k) {
+                // SAFETY: loaded by pw_context_load_module on this thread and destroyed once.
+                unsafe { pw::sys::pw_impl_module_destroy(l.module.as_ptr()) };
+            }
+        }
+
+        let mut created = false;
+        for ((stream, device), (serial, _)) in &wanted {
+            if self.loops.contains_key(&(*stream, device.clone())) {
+                continue;
+            }
+            let name = format!("{MIRROR_PREFIX}{}", self.next_loop);
+            self.next_loop += 1;
+            // SPA JSON. node.name and object.serial values are plain tokens; quote them anyway.
+            let args = format!(
+                "{{ node.description = \"Choral Chambers mirror\" \
+                   capture.props = {{ node.name = \"{name}.capture\" target.object = \"{serial}\" \
+                                      node.passive = true node.dont-reconnect = true }} \
+                   playback.props = {{ node.name = \"{name}\" target.object = \"{device}\" \
+                                       node.dont-reconnect = true }} }}"
+            );
+            let module = CString::new("libpipewire-module-loopback").expect("no NUL");
+            let args = CString::new(args).map_err(|_| anyhow!("device name with a NUL byte"))?;
+            // SAFETY: the context outlives the module (destroyed in reconcile or Drop).
+            let raw = unsafe {
+                pw::sys::pw_context_load_module(
+                    self.context.as_raw_ptr(),
+                    module.as_ptr(),
+                    args.as_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            match NonNull::new(raw) {
+                Some(module) => {
+                    self.loops.insert((*stream, device.clone()), Loopback { module, play_name: name, applied: None });
+                    created = true;
+                }
+                None => self.warnings.push(format!(
+                    "Não foi possível tocar em mais uma saída ({device}): o PipeWire recusou o loopback."
+                )),
+            }
+        }
+        if created {
+            // Let the new nodes appear before setting their volume.
+            self.roundtrip()?;
+        }
+
+        let by_name: HashMap<String, Global> = self
+            .globals
+            .borrow()
+            .values()
+            .filter_map(|g| Some((g.prop("node.name")?.to_owned(), g.clone())))
+            .collect();
+        let mut pending: Vec<(Global, f32, (u32, String))> = Vec::new();
+        for (k, l) in &self.loops {
+            let gain = wanted[k].1;
+            if l.applied != Some(gain) {
+                if let Some(node) = by_name.get(&l.play_name) {
+                    pending.push((node.clone(), gain, k.clone()));
+                }
+            }
+        }
+        for (node, gain, k) in pending {
+            self.set_volume(std::slice::from_ref(&node), gain)?;
+            if let Some(l) = self.loops.get_mut(&k) {
+                l.applied = Some(gain);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PwBackend {
+    fn drop(&mut self) {
+        for (_, l) in self.loops.drain() {
+            // SAFETY: each module is destroyed exactly once, before the context.
+            unsafe { pw::sys::pw_impl_module_destroy(l.module.as_ptr()) };
+        }
     }
 }
 
@@ -219,6 +381,7 @@ impl AudioBackend for PwBackend {
 
     fn apps(&mut self) -> Result<Vec<App>> {
         self.roundtrip()?;
+        self.reconcile_mirrors()?;
         let globals = self.globals.borrow();
         // stream node id -> sink node.name, via links.
         let mut linked: HashMap<u32, Vec<String>> = HashMap::new();
@@ -286,28 +449,25 @@ impl AudioBackend for PwBackend {
 
     fn set_gain(&mut self, app_key: &str, gain: f32) -> Result<()> {
         self.roundtrip()?;
-        let gain = gain.clamp(0.0, 1.0);
-        let value = spa::pod::Value::Object(spa::pod::Object {
-            type_: spa::sys::SPA_TYPE_OBJECT_Props,
-            id: spa::sys::SPA_PARAM_Props,
-            properties: vec![spa::pod::Property {
-                key: spa::sys::SPA_PROP_volume,
-                flags: spa::pod::PropertyFlags::empty(),
-                value: spa::pod::Value::Float(gain),
-            }],
-        });
-        let bytes = spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &value)
-            .map_err(|e| anyhow!("building volume pod: {e:?}"))?
-            .0
-            .into_inner();
-        let pod = spa::pod::Pod::from_bytes(&bytes).ok_or_else(|| anyhow!("invalid volume pod"))?;
-        // Keep proxies alive until the roundtrip has flushed the calls.
-        let mut nodes = Vec::new();
-        for s in self.streams_of(app_key)? {
-            let node: pw::node::Node = self.registry.bind(&s.as_object())?;
-            node.set_param(spa::param::ParamType::Props, 0, pod);
-            nodes.push(node);
+        let streams = self.streams_of(app_key)?;
+        self.set_volume(&streams, gain)
+    }
+
+    fn set_mirrors(&mut self, app_key: &str, mirrors: &[Mirror]) -> Result<()> {
+        if mirrors.is_empty() {
+            self.want.remove(app_key);
+        } else {
+            self.want.insert(app_key.to_owned(), mirrors.to_vec());
         }
-        self.roundtrip()
+        self.roundtrip()?;
+        self.reconcile_mirrors()
+    }
+
+    fn pump(&mut self, timeout: Duration) {
+        self.mainloop.loop_().iterate(pw::loop_::Timeout::Finite(timeout));
+    }
+
+    fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
     }
 }

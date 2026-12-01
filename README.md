@@ -20,15 +20,20 @@ Feito em Rust, com a interface em [Rune](https://github.com/anomalyco/rune).
   Solte de volta em *Fontes* para devolvê-lo à saída padrão do sistema.
 - **Até 4 saídas**, cada uma ligada a um dispositivo. Duas saídas nunca usam o
   mesmo dispositivo.
+- **Um app em várias saídas (eco):** arraste com **Ctrl** para o app tocar
+  também em outra saída. O jogo no monitor e no fone, a música nas caixas e no
+  headset. A cópia aparece com a marca *eco* e segue o volume da saída dela.
 - **Volume por saída:** o slider ajusta todos os apps daquela saída, sem mexer
   no volume do dispositivo nem nos apps de fora dela.
 - **Memória:** saídas, volumes e quais apps vão para cada uma são salvos e
   reaplicados quando o app volta a tocar.
-- **Menu de clique direito** em cada app ("Saída II · Monitor (HDMI)",
-  "Tirar da saída"), para quem prefere não arrastar.
+- **Menu de clique direito** em cada app, que liga e desliga cada saída
+  ("Saída II · Monitor (HDMI) · eco"), para quem prefere não arrastar.
 - **Windows e Linux** com o mesmo comportamento.
 
 ![Arrastando o Firefox para a Saída II](docs/dragging.png)
+
+![Ctrl + arrastar: o Spotify ganha um eco na Saída I](docs/echoing.png)
 
 ## Download
 
@@ -73,10 +78,18 @@ Se a sua distribuição não tiver FUSE, rode com `--appimage-extract-and-run`.
 3. Arraste o app de *Fontes* para a *Saída I*. O som dele passa a sair ali.
 4. Clique em **Nova saída** para criar mais saídas, até quatro.
 5. Use o slider de cada saída para ajustar o volume de todos os apps dela.
-6. Para devolver um app ao normal, arraste-o de volta para *Fontes* ou use
-   *Tirar da saída* no clique direito.
+6. Para o app tocar em mais de uma saída, segure **Ctrl** enquanto arrasta ele
+   para a outra saída (ou marque a saída no clique direito). Ele continua onde
+   estava e ganha um *eco* na nova saída.
+7. Para devolver um app ao normal, arraste-o de volta para *Fontes* ou use
+   *Tirar de todas as saídas* no clique direito.
 
-Remover uma saída (o **×** no canto) devolve os apps dela à saída padrão.
+Cada app tem uma saída **principal** (a primeira onde você o colocou), e as
+outras são **ecos**. Arrastar um eco para *Fontes* tira só aquele eco. Se você
+tirar a saída principal, o primeiro eco vira a principal.
+
+Remover uma saída (o **×** no canto) tira os apps dela; um app que só tocava
+ali volta à saída padrão.
 
 Se o dispositivo de uma saída for desconectado (um fone Bluetooth, por
 exemplo), a saída mostra *Dispositivo desconectado*. Os apps dela voltam ao
@@ -107,7 +120,9 @@ O modelo é o mesmo nos dois sistemas:
 - uma **fonte** é um app tocando áudio, agrupado pelo executável;
 - uma **saída** é um dispositivo físico, e rotear manda todos os fluxos do app
   para ele;
-- o **volume da saída** é um ganho aplicado em cada app dentro dela.
+- o **volume da saída** é um ganho aplicado em cada app dentro dela;
+- um **eco** é uma cópia do som do app tocando em outro dispositivo, com o
+  ganho da saída do eco.
 
 | | Windows | Linux (PipeWire) |
 |---|---|---|
@@ -115,9 +130,11 @@ O modelo é o mesmo nos dois sistemas:
 | Listar saídas | `IMMDeviceEnumerator` | registry, nós `Audio/Sink` |
 | Rotear | `IAudioPolicyConfig` (API não documentada, a mesma de *Volume do app e preferências de dispositivo*) | metadata `target.object` (o que `pactl move-sink-input` faz) |
 | Volume | `ISimpleAudioVolume` em cada sessão | `Props:volume` do nó do fluxo |
+| Eco | captura de loopback do processo (WASAPI), tocada no outro dispositivo com ganho próprio | um `libpipewire-module-loopback` por fluxo, que captura o fluxo do app e toca no outro dispositivo; o ganho é o `Props:volume` do nó de reprodução |
 
 No Linux, o volume da saída usa `Props:volume`, que se multiplica com o volume
-por canal do pavucontrol em vez de brigar com ele.
+por canal do pavucontrol em vez de brigar com ele. Os ecos rodam dentro do
+Choral Chambers: fechando o app, eles param (as rotas principais continuam).
 
 ### Limitações conhecidas
 
@@ -127,8 +144,11 @@ por canal do pavucontrol em vez de brigar com ele.
 - **Alguns apps só trocam de dispositivo quando reiniciam o áudio**, como certos
   jogos. Navegadores, Discord e Spotify costumam trocar na hora.
 - **Só reprodução:** microfones e entradas não entram.
-- **Uma saída por app:** mandar o mesmo app para duas saídas ao mesmo tempo
-  ainda não é possível.
+- **Ecos param quando o Choral Chambers fecha**, porque são feitos por ele.
+- **Ecos no Windows** precisam do Windows 10 2004 ou mais novo, ainda não foram
+  testados em máquina real e têm uma pequena latência (até ~100 ms) em relação à
+  saída principal. A captura pega a árvore de processos do app; se o volume da
+  saída principal afetar o eco, ajuste o slider do eco.
 - **Volume só por saída**, não por app (decisão de projeto).
 - A interface está em português.
 
@@ -144,6 +164,7 @@ chambers route spotify hdmi    # manda o Spotify para a saída cujo nome contém
 chambers route 0 2             # pelo número da lista
 chambers gain spotify 40       # ganho do app em 40%
 chambers reset spotify         # devolve à saída padrão
+chambers mirror spotify fone --percent 60   # eco: também toca no fone, a 60%, enquanto o comando roda
 ```
 
 ## Compilar
@@ -276,8 +297,8 @@ junto com os patches que ele exige.
 - Testar e ajustar o roteamento no Windows em máquinas reais.
 - Ícone na bandeja e iniciar com o sistema.
 - Medidor de nível em cada saída.
-- Mandar um app para duas saídas ao mesmo tempo (Windows: captura de loopback
-  por processo).
+- Ecos que continuam com o Choral Chambers fechado (Linux: loopbacks no
+  servidor do PipeWire).
 - Atualizar a lista por eventos do sistema em vez de a cada segundo.
 
 ## Créditos

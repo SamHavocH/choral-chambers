@@ -11,7 +11,12 @@
 
 #![allow(non_snake_case)]
 
-use std::{collections::BTreeMap, ffi::c_void, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ffi::c_void,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use windows::{
@@ -32,7 +37,7 @@ use windows::{
     core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PWSTR},
 };
 
-use crate::{App, AudioBackend, Device};
+use crate::{App, AudioBackend, Device, Mirror, wasapi_mirror::MirrorThread};
 
 /// Declares one IAudioPolicyConfig variant. The vtable is the same in both;
 /// only the IID differs. The first 19 methods are unused here.
@@ -137,6 +142,11 @@ struct Session {
 pub struct WasapiBackend {
     enumerator: IMMDeviceEnumerator,
     policy: Option<Policy>,
+    /// Mirrors wanted per app key.
+    want: HashMap<String, Vec<Mirror>>,
+    /// Running mirrors by (captured process id, device id).
+    mirrors: HashMap<(u32, String), MirrorThread>,
+    warnings: Arc<Mutex<Vec<String>>>,
 }
 
 impl WasapiBackend {
@@ -146,7 +156,13 @@ impl WasapiBackend {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().context("CoInitializeEx")?;
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).context("MMDeviceEnumerator")?;
-            Ok(Self { enumerator, policy: Policy::load() })
+            Ok(Self {
+                enumerator,
+                policy: Policy::load(),
+                want: HashMap::new(),
+                mirrors: HashMap::new(),
+                warnings: Arc::default(),
+            })
         }
     }
 
@@ -186,6 +202,33 @@ impl WasapiBackend {
         Ok(out)
     }
 
+    /// Make the running mirror threads match `want` for the sessions playing now. One
+    /// mirror per app and device, capturing the app's first session's process tree
+    /// (capturing two processes of one tree would play it twice).
+    fn reconcile_mirrors(&mut self) -> Result<()> {
+        let sessions = self.sessions()?;
+        let mut wanted: HashMap<(u32, String), f32> = HashMap::new();
+        for (app, mirrors) in &self.want {
+            let Some(pid) = sessions.iter().find(|s| &s.key == app).map(|s| s.pid) else { continue };
+            for m in mirrors {
+                wanted.insert((pid, m.device.clone()), m.gain);
+            }
+        }
+        // Stop unwanted ones and ones whose thread ended (it left a warning); the
+        // latter restart below only if still wanted, at most once per refresh.
+        self.mirrors.retain(|k, t| wanted.contains_key(k) && !t.is_finished());
+        for ((pid, device), gain) in wanted {
+            match self.mirrors.get(&(pid, device.clone())) {
+                Some(t) => t.set_gain(gain),
+                None => {
+                    let t = MirrorThread::start(pid, device.clone(), gain, self.warnings.clone());
+                    self.mirrors.insert((pid, device), t);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn sessions_of(&self, app_key: &str) -> Result<Vec<Session>> {
         let s: Vec<_> = self.sessions()?.into_iter().filter(|s| s.key == app_key).collect();
         if s.is_empty() {
@@ -215,6 +258,7 @@ impl AudioBackend for WasapiBackend {
     }
 
     fn apps(&mut self) -> Result<Vec<App>> {
+        self.reconcile_mirrors()?;
         let mut apps: BTreeMap<String, App> = BTreeMap::new();
         for s in self.sessions()? {
             let app = apps.entry(s.key.clone()).or_insert_with(|| App {
@@ -259,6 +303,19 @@ impl AudioBackend for WasapiBackend {
             }
         }
         Ok(())
+    }
+
+    fn set_mirrors(&mut self, app_key: &str, mirrors: &[Mirror]) -> Result<()> {
+        if mirrors.is_empty() {
+            self.want.remove(app_key);
+        } else {
+            self.want.insert(app_key.to_owned(), mirrors.to_vec());
+        }
+        self.reconcile_mirrors()
+    }
+
+    fn take_warnings(&mut self) -> Vec<String> {
+        self.warnings.lock().map(|mut w| std::mem::take(&mut *w)).unwrap_or_default()
     }
 }
 

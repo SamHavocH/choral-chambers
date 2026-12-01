@@ -53,6 +53,11 @@ impl Look {
         TextStyle::new(19.0, 600.0).family(SERIF).tracking(0.6).variations("'wght' 600")
     }
 
+    /// The small italic "eco" on a chip that plays a copy of an app.
+    pub fn echo(&self) -> TextStyle {
+        TextStyle::new(15.0, 500.0).family(SERIF).italic().variations("'wght' 500")
+    }
+
     /// Candle tones for the app dots, picked by a hash of the app key.
     pub fn voice(&self, key: &str) -> Color {
         const TONES: [(f32, f32, f32); 6] = [

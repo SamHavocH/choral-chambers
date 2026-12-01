@@ -31,16 +31,28 @@ pub fn fill(s: &mut State) {
         app("spotify", "Spotify", 1, "spdif-speakers"),
         app("game", "Jogo", 2, "hdmi-monitor"),
     ];
-    s.routes = [("discord", 1), ("game", 2), ("spotify", 3)].into_iter().map(|(a, l)| (a.to_owned(), l)).collect();
+    // The game plays on the monitor and, as an echo, on the headphones too.
+    s.routes = [("discord", vec![1]), ("game", vec![2, 1]), ("spotify", vec![3])]
+        .into_iter()
+        .map(|(a, l)| (a.to_owned(), l))
+        .collect();
     s.apply_snapshot(s.devices.clone(), s.apps.clone());
 }
 
 /// `demo` plus Firefox mid-drag over the second output.
 pub fn dragging(s: &mut State) {
     fill(s);
-    s.drag_down("firefox", 60.0, 140.0, (40.0, 18.0), 200.0);
-    s.drag_move(520.0, 300.0);
+    s.drag_down("firefox", None, 60.0, 140.0, (40.0, 18.0), 200.0);
+    s.drag_move(520.0, 300.0, false);
     s.drag_over(Some(Target::Lane(2)));
+}
+
+/// `demo` plus Spotify Ctrl-dragged from its output onto the first: it will echo there.
+pub fn echoing(s: &mut State) {
+    fill(s);
+    s.drag_down("spotify", Some(3), 820.0, 228.0, (40.0, 18.0), 200.0);
+    s.drag_move(330.0, 300.0, true);
+    s.drag_over(Some(Target::Lane(1)));
 }
 
 pub fn empty(s: &mut State) {

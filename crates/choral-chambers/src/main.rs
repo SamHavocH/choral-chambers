@@ -20,7 +20,12 @@ const HEADLESS_FLAGS: &[&str] = &["--snap", "--tree", "--script", "--list-scenes
 fn spec() -> AppSpec<State> {
     AppSpec {
         min_size: Some((720.0, 420.0)),
-        scenes: &[("demo", demo::fill), ("dragging", demo::dragging), ("empty", demo::empty)],
+        scenes: &[
+            ("demo", demo::fill),
+            ("dragging", demo::dragging),
+            ("echoing", demo::echoing),
+            ("empty", demo::empty),
+        ],
         poll: Some(poll),
         ..AppSpec::new("Choral Chambers", (1080.0, 600.0), State::load, view::view)
     }
@@ -102,9 +107,10 @@ mod tests {
         assert!(rt.element_at_with(tx, ty, Pick::new()).is_some());
         rt.pointer_up(tx, ty);
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.lane_of("firefox"), Some(2));
+        assert_eq!(rt.state.lanes_of("firefox"), vec![2]);
         assert!(rt.state.drag.is_none());
-        assert!(rt.find("app-firefox").is_some(), "the chip now sits in the output");
+        assert!(rt.find("app-firefox-in-2").is_some(), "the chip now sits in the output");
+        assert!(rt.find("app-firefox").is_none(), "and left Sources");
     }
 
     #[test]

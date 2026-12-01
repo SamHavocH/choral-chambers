@@ -1,5 +1,9 @@
 //! App state and the routing rules. No UI and no audio calls here: changes go
 //! out as [`Cmd`]s to the audio worker, so this is testable headless.
+//!
+//! An app plays on one or more outputs. The first is its *main* output: the
+//! app itself is routed there and that output's volume is the app's gain. The
+//! others are *echoes*: a copy of its sound plays there at that output's volume.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -7,7 +11,7 @@ use std::{
     sync::mpsc::Sender,
 };
 
-use chambers_audio::{App, Device};
+use chambers_audio::{App, Device, Mirror};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_LANES: usize = 4;
@@ -19,6 +23,8 @@ pub enum Cmd {
     Route { app: String, device: Option<String> },
     /// Per-app gain, 0..=1: how an output's volume reaches the apps inside it.
     Gain { app: String, gain: f32 },
+    /// The app's echoes: where else it plays, each at its output's volume.
+    Mirrors { app: String, mirrors: Vec<Mirror> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -39,6 +45,8 @@ pub enum Target {
 #[derive(Debug, Clone)]
 pub struct DragState {
     pub app: String,
+    /// The output the chip was dragged out of (`None`: from Sources).
+    pub from: Option<u32>,
     /// Pointer in window points.
     pub x: f32,
     pub y: f32,
@@ -49,14 +57,24 @@ pub struct DragState {
     /// Past the slop: the ghost shows and drops count.
     pub active: bool,
     pub over: Option<Target>,
+    /// Ctrl (Cmd on macOS) is held: dropping on an output adds it instead of moving.
+    pub copy: bool,
+}
+
+/// One app's outputs in settings. Older settings saved a single lane id.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+enum SavedRoute {
+    Many(Vec<u32>),
+    One(u32),
 }
 
 /// What survives a restart.
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Saved {
     pub lanes: Vec<Lane>,
-    /// App key → lane id.
-    pub routes: BTreeMap<String, u32>,
+    /// App key → its output lane ids, main output first.
+    routes: BTreeMap<String, SavedRoute>,
 }
 
 #[derive(Default)]
@@ -64,18 +82,20 @@ pub struct State {
     pub devices: Vec<Device>,
     pub apps: Vec<App>,
     pub lanes: Vec<Lane>,
-    pub routes: BTreeMap<String, u32>,
+    /// App key → its output lane ids, main output first. Never empty.
+    pub routes: BTreeMap<String, Vec<u32>>,
     pub drag: Option<DragState>,
     /// Lane whose device picker is open.
     pub open_picker: Option<u32>,
-    /// App whose context menu is open, and where.
-    pub menu: Option<(String, rune::PointerPress)>,
+    /// Context menu open: for which app, on its chip in which output (`None`: in
+    /// Sources), and where.
+    pub menu: Option<(String, Option<u32>, rune::PointerPress)>,
     pub status: Option<String>,
     /// False until the first snapshot arrives from the audio thread.
     pub connected: bool,
     /// The serif font is registered (first frame).
     pub fonts_ready: bool,
-    /// Stream count per app at the last snapshot, to re-send gain to new streams.
+    /// Stream count per app at the last snapshot, to re-send gain and echoes to new streams.
     seen_streams: HashMap<String, usize>,
     cmds: Option<Sender<Cmd>>,
     /// Commands sent with no audio thread (headless runs and tests).
@@ -94,14 +114,36 @@ impl State {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let mut s = Self { save_path: path, ..Self::default() };
-        s.lanes = saved.lanes;
-        s.lanes.truncate(MAX_LANES);
-        s.routes = saved.routes;
-        s.routes.retain(|_, l| saved_lane_exists(&s.lanes, *l));
+        s.restore(saved);
         if s.lanes.is_empty() {
             s.add_lane();
         }
         s
+    }
+
+    fn restore(&mut self, saved: Saved) {
+        self.lanes = saved.lanes;
+        self.lanes.truncate(MAX_LANES);
+        self.routes = saved
+            .routes
+            .into_iter()
+            .filter_map(|(app, r)| {
+                let mut ids = match r {
+                    SavedRoute::Many(v) => v,
+                    SavedRoute::One(id) => vec![id],
+                };
+                ids.retain(|id| self.lanes.iter().any(|l| l.id == *id));
+                dedup_keep_order(&mut ids);
+                (!ids.is_empty()).then_some((app, ids))
+            })
+            .collect();
+    }
+
+    fn saved(&self) -> Saved {
+        Saved {
+            lanes: self.lanes.clone(),
+            routes: self.routes.iter().map(|(a, ids)| (a.clone(), SavedRoute::Many(ids.clone()))).collect(),
+        }
     }
 
     pub fn connect(&mut self, tx: Sender<Cmd>) {
@@ -119,11 +161,10 @@ impl State {
 
     fn save(&self) {
         let Some(path) = &self.save_path else { return };
-        let saved = Saved { lanes: self.lanes.clone(), routes: self.routes.clone() };
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Ok(json) = serde_json::to_vec_pretty(&saved) {
+        if let Ok(json) = serde_json::to_vec_pretty(&self.saved()) {
             let _ = std::fs::write(path, json);
         }
     }
@@ -136,16 +177,32 @@ impl State {
         self.lanes.iter().position(|l| l.id == id)
     }
 
-    pub fn lane_of(&self, app: &str) -> Option<u32> {
-        self.routes.get(app).copied().filter(|id| self.lane(*id).is_some())
+    /// The app's outputs, main first (empty: it plays on the system default).
+    pub fn lanes_of(&self, app: &str) -> Vec<u32> {
+        self.routes
+            .get(app)
+            .map(|ids| ids.iter().copied().filter(|id| self.lane(*id).is_some()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The app's main output.
+    pub fn main_lane(&self, app: &str) -> Option<u32> {
+        self.lanes_of(app).first().copied()
+    }
+
+    /// The app plays in `lane` as an echo (a copy), not as its main output.
+    pub fn is_echo(&self, app: &str, lane: u32) -> bool {
+        let lanes = self.lanes_of(app);
+        lanes.first() != Some(&lane) && lanes.contains(&lane)
     }
 
     pub fn device(&self, id: &str) -> Option<&Device> {
         self.devices.iter().find(|d| d.id == id)
     }
 
+    /// Apps playing in `lane`, as main output or echo.
     pub fn apps_in(&self, lane: u32) -> impl Iterator<Item = &App> {
-        self.apps.iter().filter(move |a| self.lane_of(&a.key) == Some(lane))
+        self.apps.iter().filter(move |a| self.lanes_of(&a.key).contains(&lane))
     }
 
     pub fn can_add_lane(&self) -> bool {
@@ -167,12 +224,13 @@ impl State {
         self.save();
     }
 
-    /// Remove an output; its apps go back to the system default.
+    /// Remove an output; each of its apps leaves it (one that played only there goes
+    /// back to the system default).
     pub fn remove_lane(&mut self, id: u32) {
         let apps: Vec<String> =
-            self.routes.iter().filter(|(_, l)| **l == id).map(|(a, _)| a.clone()).collect();
+            self.routes.iter().filter(|(_, ids)| ids.contains(&id)).map(|(a, _)| a.clone()).collect();
         for app in apps {
-            self.assign(&app, None);
+            self.place(&app, Some(id), None, false);
         }
         self.lanes.retain(|l| l.id != id);
         if self.open_picker == Some(id) {
@@ -181,28 +239,112 @@ impl State {
         self.save();
     }
 
-    /// Put `app` in an output (`None`: take it out, back to the default device).
-    pub fn assign(&mut self, app: &str, lane: Option<u32>) {
-        match lane.and_then(|id| self.lane(id).cloned()) {
-            Some(l) => {
-                if self.lane_of(app) == Some(l.id) {
-                    return;
-                }
-                self.routes.insert(app.to_owned(), l.id);
-                if let Some(dev) = l.device {
-                    self.send(Cmd::Route { app: app.into(), device: Some(dev) });
-                }
-                self.send(Cmd::Gain { app: app.into(), gain: l.volume });
+    /// Move or copy `app` between outputs.
+    ///
+    /// - to an output, `copy` false: it leaves `from` and plays in `to` (from Sources:
+    ///   it starts playing in `to`).
+    /// - to an output, `copy` true: it also plays in `to` (an echo, or its main
+    ///   output if it played nowhere yet).
+    /// - to `None` (Sources): it leaves `from`.
+    pub fn place(&mut self, app: &str, from: Option<u32>, to: Option<u32>, copy: bool) {
+        let old = self.lanes_of(app);
+        let mut new = old.clone();
+        let add = |new: &mut Vec<u32>, t: u32| {
+            if !new.contains(&t) {
+                new.push(t);
             }
-            None => {
-                if self.routes.remove(app).is_none() {
-                    return;
+        };
+        match (from, to.filter(|id| self.lane(*id).is_some())) {
+            (None, Some(t)) => add(&mut new, t),
+            (Some(_), Some(t)) if copy => add(&mut new, t),
+            (Some(f), Some(t)) => match new.iter().position(|id| *id == f) {
+                Some(i) if !new.contains(&t) => new[i] = t,
+                Some(i) if f != t => {
+                    new.remove(i);
                 }
-                self.send(Cmd::Route { app: app.into(), device: None });
-                self.send(Cmd::Gain { app: app.into(), gain: 1.0 });
+                Some(_) => {}
+                None if !new.contains(&t) => new.push(t),
+                None => {}
+            },
+            (Some(f), None) => new.retain(|id| *id != f),
+            (None, None) => {}
+        }
+        self.commit(app, old, new);
+    }
+
+    /// Add `lane` to the app's outputs, or take it out if it's there (the context menu).
+    pub fn toggle(&mut self, app: &str, lane: u32) {
+        if self.lanes_of(app).contains(&lane) {
+            self.place(app, Some(lane), None, false);
+        } else {
+            self.place(app, None, Some(lane), true);
+        }
+    }
+
+    /// Take the app out of every output: back to the system default.
+    pub fn clear(&mut self, app: &str) {
+        let old = self.lanes_of(app);
+        self.commit(app, old, Vec::new());
+    }
+
+    /// Store the app's new outputs and tell the audio thread what changed.
+    fn commit(&mut self, app: &str, old: Vec<u32>, new: Vec<u32>) {
+        if old == new {
+            return;
+        }
+        if new.is_empty() {
+            self.routes.remove(app);
+        } else {
+            self.routes.insert(app.to_owned(), new.clone());
+        }
+        if old.first() != new.first() {
+            let main = new.first().and_then(|id| self.lane(*id)).cloned();
+            match main {
+                Some(l) => {
+                    if let Some(dev) = l.device {
+                        self.send(Cmd::Route { app: app.into(), device: Some(dev) });
+                    }
+                    self.send(Cmd::Gain { app: app.into(), gain: l.volume });
+                }
+                None => {
+                    self.send(Cmd::Route { app: app.into(), device: None });
+                    self.send(Cmd::Gain { app: app.into(), gain: 1.0 });
+                }
             }
         }
+        if old.get(1..).unwrap_or_default() != new.get(1..).unwrap_or_default() {
+            self.send_mirrors(app);
+        }
         self.save();
+    }
+
+    /// The app's echoes as the audio thread wants them.
+    fn mirrors_of(&self, app: &str) -> Vec<Mirror> {
+        self.lanes_of(app)
+            .iter()
+            .skip(1)
+            .filter_map(|id| self.lane(*id))
+            .filter_map(|l| Some(Mirror { device: l.device.clone()?, gain: l.volume }))
+            .collect()
+    }
+
+    fn send_mirrors(&mut self, app: &str) {
+        let mirrors = self.mirrors_of(app);
+        self.send(Cmd::Mirrors { app: app.into(), mirrors });
+    }
+
+    /// Apps with `lane` as main output, and apps echoing in it.
+    fn split_by_role(&self, lane: u32) -> (Vec<String>, Vec<String>) {
+        let mut main = Vec::new();
+        let mut echo = Vec::new();
+        for (app, ids) in &self.routes {
+            if ids.first() == Some(&lane) {
+                main.push(app.clone());
+            } else if ids.contains(&lane) {
+                echo.push(app.clone());
+            }
+        }
+        (main, echo)
     }
 
     /// Devices an output may pick: its own, and any no other output uses.
@@ -219,9 +361,12 @@ impl State {
             return;
         }
         self.lanes[i].device = Some(device.to_owned());
-        let apps: Vec<String> = self.apps_in(lane).map(|a| a.key.clone()).collect();
-        for app in apps {
+        let (main, echo) = self.split_by_role(lane);
+        for app in main {
             self.send(Cmd::Route { app, device: Some(device.to_owned()) });
+        }
+        for app in echo {
+            self.send_mirrors(&app);
         }
         self.save();
     }
@@ -231,9 +376,12 @@ impl State {
         let Some(i) = self.lane_index(lane) else { return };
         let volume = volume.clamp(0.0, 1.0);
         self.lanes[i].volume = volume;
-        let apps: Vec<String> = self.apps_in(lane).map(|a| a.key.clone()).collect();
-        for app in apps {
+        let (main, echo) = self.split_by_role(lane);
+        for app in main {
             self.send(Cmd::Gain { app, gain: volume });
+        }
+        for app in echo {
+            self.send_mirrors(&app);
         }
         if done {
             self.save();
@@ -250,7 +398,7 @@ impl State {
         let mut seen = HashMap::new();
         for app in &self.apps {
             seen.insert(app.key.clone(), app.streams);
-            let Some(lane) = self.lane_of(&app.key).and_then(|id| self.lane(id)) else { continue };
+            let Some(lane) = self.main_lane(&app.key).and_then(|id| self.lane(id)) else { continue };
             if let Some(dev) = &lane.device {
                 let present = self.devices.iter().any(|d| &d.id == dev);
                 if present && !app.devices.iter().any(|d| d == dev) {
@@ -259,6 +407,11 @@ impl State {
             }
             if self.seen_streams.get(&app.key) != Some(&app.streams) {
                 cmds.push(Cmd::Gain { app: app.key.clone(), gain: lane.volume });
+                // The audio thread keeps echoes going for new streams, but only once it
+                // has heard of them: after a restart, the first sight of the app tells it.
+                if self.lanes_of(&app.key).len() > 1 {
+                    cmds.push(Cmd::Mirrors { app: app.key.clone(), mirrors: self.mirrors_of(&app.key) });
+                }
             }
         }
         self.seen_streams = seen;
@@ -269,20 +422,31 @@ impl State {
 
     // ---- dragging -------------------------------------------------------
 
-    pub fn drag_down(&mut self, app: &str, x: f32, y: f32, grab: (f32, f32), w: f32) {
+    pub fn drag_down(&mut self, app: &str, from: Option<u32>, x: f32, y: f32, grab: (f32, f32), w: f32) {
         self.menu = None;
-        self.drag =
-            Some(DragState { app: app.to_owned(), x, y, start: (x, y), grab, w, active: false, over: None });
+        self.drag = Some(DragState {
+            app: app.to_owned(),
+            from,
+            x,
+            y,
+            start: (x, y),
+            grab,
+            w,
+            active: false,
+            over: None,
+            copy: false,
+        });
     }
 
     /// Returns true once the pointer has moved past the slop (4 pt).
-    pub fn drag_move(&mut self, x: f32, y: f32) -> bool {
+    pub fn drag_move(&mut self, x: f32, y: f32, copy: bool) -> bool {
         let Some(d) = &mut self.drag else { return false };
         if !d.active && (x - d.start.0).hypot(y - d.start.1) >= 4.0 {
             d.active = true;
         }
         d.x = x;
         d.y = y;
+        d.copy = copy;
         d.active
     }
 
@@ -292,21 +456,30 @@ impl State {
         }
     }
 
-    pub fn drag_up(&mut self, cancelled: bool) {
+    pub fn drag_up(&mut self, cancelled: bool, copy: bool) {
         let Some(d) = self.drag.take() else { return };
         if cancelled || !d.active {
             return;
         }
         match d.over {
-            Some(Target::Lane(id)) => self.assign(&d.app, Some(id)),
-            Some(Target::Sources) => self.assign(&d.app, None),
+            Some(Target::Lane(id)) => self.place(&d.app, d.from, Some(id), copy),
+            Some(Target::Sources) => {
+                if let Some(from) = d.from {
+                    self.place(&d.app, Some(from), None, false);
+                }
+            }
             None => {}
         }
     }
 }
 
-fn saved_lane_exists(lanes: &[Lane], id: u32) -> bool {
-    lanes.iter().any(|l| l.id == id)
+fn dedup_keep_order(ids: &mut Vec<u32>) {
+    let mut seen = Vec::with_capacity(ids.len());
+    ids.retain(|id| {
+        let new = !seen.contains(id);
+        seen.push(*id);
+        new
+    });
 }
 
 /// `%APPDATA%\choral-chambers\settings.json` on Windows, `$XDG_CONFIG_HOME/choral-chambers/settings.json`
@@ -334,15 +507,23 @@ mod tests {
         s
     }
 
+    fn drag(s: &mut State, app: &str, from: Option<u32>, to: Option<Target>, copy: bool) {
+        s.drag_down(app, from, 10.0, 10.0, (4.0, 4.0), 180.0);
+        s.drag_move(400.0, 200.0, copy);
+        s.drag_over(to);
+        s.drag_up(false, copy);
+    }
+
+    fn device(s: &State, lane: u32) -> String {
+        s.lane(lane).unwrap().device.clone().unwrap()
+    }
+
     #[test]
     fn dropping_on_an_output_routes_and_applies_its_volume() {
         let mut s = state();
         let lane = s.lanes[1].clone();
-        s.drag_down("firefox", 10.0, 10.0, (4.0, 4.0), 180.0);
-        s.drag_move(400.0, 200.0);
-        s.drag_over(Some(Target::Lane(lane.id)));
-        s.drag_up(false);
-        assert_eq!(s.lane_of("firefox"), Some(lane.id));
+        drag(&mut s, "firefox", None, Some(Target::Lane(lane.id)), false);
+        assert_eq!(s.lanes_of("firefox"), vec![lane.id]);
         assert_eq!(
             s.outbox,
             vec![
@@ -355,35 +536,101 @@ mod tests {
     #[test]
     fn dropping_on_sources_gives_the_app_back_to_the_default() {
         let mut s = state();
-        assert!(s.lane_of("spotify").is_some());
-        s.drag_down("spotify", 0.0, 0.0, (0.0, 0.0), 180.0);
-        s.drag_move(50.0, 50.0);
-        s.drag_over(Some(Target::Sources));
-        s.drag_up(false);
-        assert_eq!(s.lane_of("spotify"), None);
+        let lane = s.main_lane("discord").unwrap();
+        drag(&mut s, "discord", Some(lane), Some(Target::Sources), false);
+        assert!(s.lanes_of("discord").is_empty());
         assert_eq!(
             s.outbox,
-            vec![Cmd::Route { app: "spotify".into(), device: None }, Cmd::Gain { app: "spotify".into(), gain: 1.0 }]
+            vec![Cmd::Route { app: "discord".into(), device: None }, Cmd::Gain { app: "discord".into(), gain: 1.0 }]
         );
     }
 
     #[test]
     fn a_press_without_moving_or_a_drop_outside_changes_nothing() {
         let mut s = state();
-        s.drag_down("firefox", 0.0, 0.0, (0.0, 0.0), 180.0);
-        s.drag_up(false);
-        s.drag_down("firefox", 0.0, 0.0, (0.0, 0.0), 180.0);
-        s.drag_move(5.0, 900.0);
+        s.drag_down("firefox", None, 0.0, 0.0, (0.0, 0.0), 180.0);
+        s.drag_up(false, false);
+        s.drag_down("firefox", None, 0.0, 0.0, (0.0, 0.0), 180.0);
+        s.drag_move(5.0, 900.0, false);
         s.drag_over(None);
-        s.drag_up(false);
-        assert_eq!(s.lane_of("firefox"), None);
+        s.drag_up(false, false);
+        assert!(s.lanes_of("firefox").is_empty());
         assert!(s.outbox.is_empty());
     }
 
     #[test]
-    fn output_volume_reaches_only_its_apps() {
+    fn moving_between_outputs_moves_the_main_output() {
         let mut s = state();
-        let id = s.lane_of("spotify").unwrap();
+        drag(&mut s, "discord", Some(1), Some(Target::Lane(2)), false);
+        assert_eq!(s.lanes_of("discord"), vec![2]);
+        assert!(s.outbox.contains(&Cmd::Route { app: "discord".into(), device: Some(device(&s, 2)) }));
+    }
+
+    #[test]
+    fn ctrl_drop_adds_an_echo_and_keeps_the_main_output() {
+        let mut s = state();
+        drag(&mut s, "discord", Some(1), Some(Target::Lane(3)), true);
+        assert_eq!(s.lanes_of("discord"), vec![1, 3]);
+        assert!(s.is_echo("discord", 3));
+        let gain = s.lane(3).unwrap().volume;
+        assert_eq!(
+            s.outbox,
+            vec![Cmd::Mirrors {
+                app: "discord".into(),
+                mirrors: vec![Mirror { device: device(&s, 3), gain }]
+            }]
+        );
+    }
+
+    #[test]
+    fn an_echoes_volume_comes_from_its_output() {
+        let mut s = state();
+        s.place("discord", None, Some(3), true);
+        s.outbox.clear();
+        s.set_lane_volume(3, 0.25, true);
+        assert!(s.outbox.contains(&Cmd::Mirrors {
+            app: "discord".into(),
+            mirrors: vec![Mirror { device: device(&s, 3), gain: 0.25 }]
+        }));
+        assert!(!s.outbox.iter().any(|c| matches!(c, Cmd::Gain { app, .. } if app == "discord")));
+    }
+
+    #[test]
+    fn dropping_an_echo_on_sources_removes_only_the_echo() {
+        let mut s = state();
+        s.place("discord", None, Some(3), true);
+        s.outbox.clear();
+        drag(&mut s, "discord", Some(3), Some(Target::Sources), false);
+        assert_eq!(s.lanes_of("discord"), vec![1]);
+        assert_eq!(s.outbox, vec![Cmd::Mirrors { app: "discord".into(), mirrors: vec![] }]);
+    }
+
+    #[test]
+    fn taking_out_the_main_output_promotes_the_echo() {
+        let mut s = state();
+        s.place("discord", None, Some(3), true);
+        s.outbox.clear();
+        s.place("discord", Some(1), None, false);
+        assert_eq!(s.lanes_of("discord"), vec![3]);
+        assert!(s.outbox.contains(&Cmd::Route { app: "discord".into(), device: Some(device(&s, 3)) }));
+        assert!(s.outbox.contains(&Cmd::Mirrors { app: "discord".into(), mirrors: vec![] }));
+    }
+
+    #[test]
+    fn the_menu_toggles_outputs() {
+        let mut s = state();
+        s.toggle("discord", 2);
+        assert_eq!(s.lanes_of("discord"), vec![1, 2]);
+        s.toggle("discord", 2);
+        assert_eq!(s.lanes_of("discord"), vec![1]);
+        s.toggle("firefox", 2);
+        assert_eq!(s.lanes_of("firefox"), vec![2], "an app in no output gets it as main");
+    }
+
+    #[test]
+    fn output_volume_reaches_only_its_main_apps_as_gain() {
+        let mut s = state();
+        let id = s.main_lane("spotify").unwrap();
         s.set_lane_volume(id, 0.3, true);
         assert!(s.outbox.iter().all(|c| matches!(c, Cmd::Gain { gain, .. } if *gain == 0.3)));
         let mut apps: Vec<_> =
@@ -395,13 +642,16 @@ mod tests {
     }
 
     #[test]
-    fn changing_an_outputs_device_moves_its_apps() {
+    fn changing_an_outputs_device_moves_its_apps_and_echoes() {
         let mut s = state();
-        let id = s.lane_of("spotify").unwrap();
-        let free = s.free_devices(id).into_iter().find(|d| s.lane(id).unwrap().device.as_deref() != Some(&d.id));
+        s.place("discord", None, Some(3), true);
+        s.outbox.clear();
+        let free = s.free_devices(3).into_iter().find(|d| s.lane(3).unwrap().device.as_deref() != Some(&d.id));
         let dev = free.expect("a free device").id.clone();
-        s.set_lane_device(id, &dev);
-        assert!(s.outbox.contains(&Cmd::Route { app: "spotify".into(), device: Some(dev) }));
+        s.set_lane_device(3, &dev);
+        assert!(s.outbox.contains(&Cmd::Route { app: "spotify".into(), device: Some(dev.clone()) }));
+        let gain = s.lane(3).unwrap().volume;
+        assert!(s.outbox.contains(&Cmd::Mirrors { app: "discord".into(), mirrors: vec![Mirror { device: dev, gain }] }));
     }
 
     #[test]
@@ -427,17 +677,18 @@ mod tests {
     #[test]
     fn removing_an_output_resets_its_apps() {
         let mut s = state();
-        let id = s.lane_of("spotify").unwrap();
+        let id = s.main_lane("spotify").unwrap();
         s.remove_lane(id);
-        assert_eq!(s.lane_of("spotify"), None);
+        assert!(s.lanes_of("spotify").is_empty());
         assert!(s.outbox.contains(&Cmd::Route { app: "spotify".into(), device: None }));
     }
 
     #[test]
-    fn a_reopened_app_gets_its_rule_again() {
+    fn a_reopened_app_gets_its_rules_again() {
         let mut s = state();
-        let id = s.lane_of("spotify").unwrap();
-        let dev = s.lane(id).unwrap().device.clone().unwrap();
+        s.place("spotify", None, Some(1), true);
+        s.outbox.clear();
+        let dev = device(&s, s.main_lane("spotify").unwrap());
         let devices = s.devices.clone();
         // Spotify restarts: it shows up on the default device with a new stream.
         let mut apps = s.apps.clone();
@@ -447,13 +698,27 @@ mod tests {
         s.apply_snapshot(devices, apps);
         assert!(s.outbox.contains(&Cmd::Route { app: "spotify".into(), device: Some(dev) }));
         assert!(s.outbox.iter().any(|c| matches!(c, Cmd::Gain { app, .. } if app == "spotify")));
+        assert!(s.outbox.iter().any(|c| matches!(c, Cmd::Mirrors { app, mirrors } if app == "spotify" && mirrors.len() == 1)));
     }
 
     #[test]
     fn saved_state_round_trips() {
-        let s = state();
-        let saved = Saved { lanes: s.lanes.clone(), routes: s.routes.clone() };
-        let back: Saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
-        assert_eq!(back, saved);
+        let mut s = state();
+        s.place("discord", None, Some(3), true);
+        let json = serde_json::to_vec(&s.saved()).unwrap();
+        let mut back = State::default();
+        back.restore(serde_json::from_slice(&json).unwrap());
+        assert_eq!(back.routes, s.routes);
+        assert_eq!(back.lanes, s.lanes);
+    }
+
+    #[test]
+    fn settings_from_before_echoes_still_load() {
+        let old = r#"{"lanes":[{"id":1,"device":"a","volume":1.0},{"id":2,"device":"b","volume":0.5}],
+                      "routes":{"spotify":2,"gone":9}}"#;
+        let mut s = State::default();
+        s.restore(serde_json::from_str(old).unwrap());
+        assert_eq!(s.lanes_of("spotify"), vec![2]);
+        assert!(s.lanes_of("gone").is_empty(), "rules for removed outputs are dropped");
     }
 }

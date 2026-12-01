@@ -2,7 +2,7 @@
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use chambers_audio::{App, AudioBackend, Device};
+use chambers_audio::{App, AudioBackend, Device, Mirror};
 
 #[derive(Parser)]
 #[command(name = "chambers", about = "Route each app's audio to an output device")]
@@ -21,6 +21,17 @@ enum Cmd {
     Reset { app: String },
     /// Set an app's gain, 0–100 (what an output lane's volume slider will drive).
     Gain { app: String, percent: f32 },
+    /// Also play an app on another device (its own output stays), while this runs.
+    Mirror {
+        app: String,
+        device: String,
+        /// The copy's volume, 0–100.
+        #[arg(long, default_value_t = 100.0)]
+        percent: f32,
+        /// Stop after this many seconds (0: until Ctrl+C).
+        #[arg(long, default_value_t = 0)]
+        seconds: u64,
+    },
 }
 
 fn main() -> Result<()> {
@@ -39,6 +50,25 @@ fn main() -> Result<()> {
             let app = find_app(audio.as_mut(), &app)?;
             audio.route(&app.key, None)?;
             println!("{} → padrão do sistema", app.name);
+            Ok(())
+        }
+        Cmd::Mirror { app, device, percent, seconds } => {
+            let app = find_app(audio.as_mut(), &app)?;
+            let dev = find_device(audio.as_mut(), &device)?;
+            audio.set_mirrors(&app.key, &[Mirror { device: dev.id.clone(), gain: percent / 100.0 }])?;
+            println!("{} também → {} ({percent:.0}%)", app.name, dev.name);
+            let until = (seconds > 0).then(|| std::time::Instant::now() + std::time::Duration::from_secs(seconds));
+            let mut last = std::time::Instant::now();
+            while until.is_none_or(|t| std::time::Instant::now() < t) {
+                audio.pump(std::time::Duration::from_millis(50));
+                if last.elapsed() >= std::time::Duration::from_secs(1) {
+                    audio.apps()?; // keeps the copy in step with the app's streams
+                    last = std::time::Instant::now();
+                }
+                for w in audio.take_warnings() {
+                    eprintln!("{w}");
+                }
+            }
             Ok(())
         }
         Cmd::Gain { app, percent } => {

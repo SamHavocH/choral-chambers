@@ -38,7 +38,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             text(match (&s.status, s.connected) {
                 (Some(msg), _) => msg.clone(),
                 (None, false) => "Conectando ao áudio do sistema…".into(),
-                (None, true) => "Clique com o botão direito num app para mais opções".into(),
+                (None, true) => {
+                    "Ctrl + arrastar toca o app em mais de uma saída · clique direito para mais opções".into()
+                }
             })
             .key("status")
             .font(l.k.ty.small)
@@ -53,7 +55,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     if let Some(g) = s.drag.as_ref().filter(|g| g.active) {
         if let Some(app) = s.apps.iter().find(|a| a.key == g.app) {
-            let ghost = chip_body(&l, app, "ghost".into())
+            let echo = g.copy && g.over.is_some_and(|t| t != Target::Sources);
+            let ghost = chip_body(&l, app, "ghost".into(), echo)
                 .w(g.w)
                 .absolute(g.x - g.grab.0, g.y - g.grab.1)
                 .fill(l.panel_hi)
@@ -153,7 +156,7 @@ fn over(s: &State, t: Target) -> bool {
 }
 
 fn sources(s: &State, cx: &mut Cx<State>, l: &Look, layer: &mut Vec<El>) -> El {
-    let free: Vec<&App> = s.apps.iter().filter(|a| s.lane_of(&a.key).is_none()).collect();
+    let free: Vec<&App> = s.apps.iter().filter(|a| s.lanes_of(&a.key).is_empty()).collect();
     let mut p = panel(l, over(s, Target::Sources))
         .key("sources")
         .data(Target::Sources)
@@ -166,7 +169,7 @@ fn sources(s: &State, cx: &mut Cx<State>, l: &Look, layer: &mut Vec<El>) -> El {
         p = p.child(empty_hint(l, hint));
     }
     for app in free {
-        p = p.child(chip(s, cx, l, layer, app));
+        p = p.child(chip(s, cx, l, layer, app, None));
     }
     p
 }
@@ -241,7 +244,7 @@ fn lane_view(s: &State, cx: &mut Cx<State>, l: &Look, layer: &mut Vec<El>, id: u
     let mut any = false;
     for app in s.apps_in(id) {
         any = true;
-        p = p.child(chip(s, cx, l, layer, app));
+        p = p.child(chip(s, cx, l, layer, app, Some(id)));
     }
     if !any {
         p = p.child(empty_hint(l, "Solte apps aqui"));
@@ -276,14 +279,21 @@ fn empty_hint(l: &Look, msg: &str) -> El {
         .child(text(msg).font(l.k.ty.small).color(l.k.c.text_faint))
 }
 
-fn chip_key(app: &str) -> String {
-    format!("app-{}", app.replace('/', "_"))
+/// One chip per app and place: `app-<key>` in Sources, `app-<key>-in-<lane>` in an output.
+fn chip_key(app: &str, lane: Option<u32>) -> String {
+    let app = app.replace('/', "_");
+    match lane {
+        Some(id) => format!("app-{app}-in-{id}"),
+        None => format!("app-{app}"),
+    }
 }
 
-fn chip_body(l: &Look, app: &App, key: String) -> El {
+/// `echo`: the chip stands for a copy of the app's sound (it plays here besides its main
+/// output), marked with a small serif "eco".
+fn chip_body(l: &Look, app: &App, key: String, echo: bool) -> El {
     let streams = if app.streams > 1 { format!("{}×", app.streams) } else { String::new() };
     let voice = l.voice(&app.key);
-    row()
+    let mut chip = row()
         .key(key)
         .h(CHIP_H)
         .padding(10.0)
@@ -291,66 +301,84 @@ fn chip_body(l: &Look, app: &App, key: String) -> El {
         .items_center()
         .radius(8.0)
         .fill(l.chip)
-        .border(1.0, l.k.c.border_muted)
+        .border(1.0, if echo { l.brass } else { l.k.c.border_muted })
         // A small flame: the dot plus a soft halo in the same tone.
         .child(el().size(9.0, 9.0).radius(4.5).fill(voice).shadow(0.0, 8.0, voice.alpha(0.6)))
-        .child(text(app.name.clone()).font(l.k.ty.ui).color(l.k.c.text_base).truncate().grow(1.0))
-        .child(text(streams).font(l.k.ty.small).color(l.k.c.text_faint))
+        .child(text(app.name.clone()).font(l.k.ty.ui).color(l.k.c.text_base).truncate().grow(1.0));
+    if echo {
+        chip = chip.child(text("eco").font(l.echo()).color(l.gold.alpha(0.85)));
+    }
+    chip.child(text(streams).font(l.k.ty.small).color(l.k.c.text_faint))
 }
 
-fn chip(s: &State, cx: &mut Cx<State>, l: &Look, layer: &mut Vec<El>, app: &App) -> El {
-    let key = chip_key(&app.key);
+fn chip(s: &State, cx: &mut Cx<State>, l: &Look, layer: &mut Vec<El>, app: &App, lane: Option<u32>) -> El {
+    let key = chip_key(&app.key, lane);
     let origin = cx.window_layout(&key).map_or((0.0, 0.0), |r| (r[0], r[1]));
-    let dragging = s.drag.as_ref().is_some_and(|g| g.active && g.app == app.key);
+    // A moved chip dims where it was; a copied one stays (it keeps playing there).
+    let dragging = s.drag.as_ref().is_some_and(|g| g.active && g.app == app.key && g.from == lane && !g.copy);
+    let echo = lane.is_some_and(|id| s.is_echo(&app.key, id));
 
     let (drag_app, menu_app) = (app.key.clone(), app.key.clone());
-    let body = chip_body(l, app, key.clone())
+    let place = match lane.and_then(|id| s.lane_index(id)) {
+        Some(i) if echo => format!("eco na saída {}", roman(i + 1)),
+        Some(i) => format!("saída {}", roman(i + 1)),
+        None => "sem saída".into(),
+    };
+    let body = chip_body(l, app, key.clone(), echo)
         .w_full()
         .role("button")
-        .label(format!("{}, arraste para uma saída", app.name))
+        .label(format!("{}, {place}: arraste para outra saída, com Ctrl para tocar também nela", app.name))
         .focusable(true)
         .hover_fill(l.panel_hi)
         .opacity(if dragging { 0.3 } else { 1.0 })
         .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             let (x, y) = (origin.0 + d.start_x + d.dx, origin.1 + d.start_y + d.dy);
+            let copy = tx.mods().ctrl || tx.mods().cmd;
             match d.phase {
-                Phase::Down => s.drag_down(&drag_app, x, y, (d.start_x, d.start_y), d.w),
+                Phase::Down => s.drag_down(&drag_app, lane, x, y, (d.start_x, d.start_y), d.w),
                 Phase::Move => {
-                    if s.drag_move(x, y) {
+                    if s.drag_move(x, y, copy) {
                         tx.elements_at(x, y, |s: &mut State, picked, _| {
                             s.drag_over(picked.iter().find_map(|p| p.data::<Target>().copied()));
                         });
                     }
                 }
-                Phase::Up => s.drag_up(d.cancelled()),
+                Phase::Up => s.drag_up(d.cancelled(), copy),
             }
         })
         .on_secondary_press(move |s: &mut State, p: PointerPress, _: &mut Tx| {
-            s.menu = Some((menu_app.clone(), p));
+            s.menu = Some((menu_app.clone(), lane, p));
         });
 
-    let point = s.menu.as_ref().filter(|(a, _)| *a == app.key).map(|(_, p)| *p);
-    let current = s.lane_of(&app.key);
+    let point = s.menu.as_ref().filter(|(a, at, _)| *a == app.key && *at == lane).map(|(_, _, p)| *p);
+    let current = s.lanes_of(&app.key);
     let mut menu = context_menu(format!("menu-{key}"), body, point).on_close(|s: &mut State| s.menu = None);
-    for (i, lane) in s.lanes.iter().enumerate() {
-        let dev = lane.device.as_deref().and_then(|d| s.device(d)).map_or("sem dispositivo", |d| d.name.as_str());
-        let (id, a) = (lane.id, app.key.clone());
+    for (i, out) in s.lanes.iter().enumerate() {
+        let dev = out.device.as_deref().and_then(|d| s.device(d)).map_or("sem dispositivo", |d| d.name.as_str());
+        let (id, a) = (out.id, app.key.clone());
+        let role = match current.iter().position(|x| *x == id) {
+            Some(0) => " · principal",
+            Some(_) => " · eco",
+            None => "",
+        };
         menu = menu.item(
-            MenuItem::new(format!("Saída {} · {dev}", roman(i + 1)))
+            MenuItem::new(format!("Saída {} · {dev}{role}", roman(i + 1)))
                 .key(format!("to-{id}"))
-                .checked(current == Some(id))
+                .checked(current.contains(&id))
                 .on_select(move |s: &mut State| {
                     s.menu = None;
-                    s.assign(&a, Some(id));
+                    s.toggle(&a, id);
                 }),
         );
     }
-    if current.is_some() {
+    if !current.is_empty() {
         let a = app.key.clone();
-        menu = menu.separator().item(MenuItem::new("Tirar da saída").key("to-none").on_select(move |s: &mut State| {
-            s.menu = None;
-            s.assign(&a, None);
-        }));
+        menu = menu.separator().item(MenuItem::new("Tirar de todas as saídas").key("to-none").on_select(
+            move |s: &mut State| {
+                s.menu = None;
+                s.clear(&a);
+            },
+        ));
     }
     menu.build(&l.k, layer)
 }
