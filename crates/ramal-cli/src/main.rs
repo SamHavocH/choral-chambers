@@ -1,0 +1,112 @@
+//! `ramal` — spike CLI to validate per-app output routing before the UI.
+
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
+use ramal_audio::{App, AudioBackend, Device};
+
+#[derive(Parser)]
+#[command(name = "ramal", about = "Route each app's audio to an output device")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List output devices and playing apps (default).
+    List,
+    /// Send an app to an output device. Both accept a list index or part of the name.
+    Route { app: String, device: String },
+    /// Give an app back to the system default output.
+    Reset { app: String },
+    /// Set an app's gain, 0–100 (what an output lane's volume slider will drive).
+    Gain { app: String, percent: f32 },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let mut audio = ramal_audio::open()?;
+    match cli.cmd.unwrap_or(Cmd::List) {
+        Cmd::List => list(audio.as_mut()),
+        Cmd::Route { app, device } => {
+            let app = find_app(audio.as_mut(), &app)?;
+            let dev = find_device(audio.as_mut(), &device)?;
+            audio.route(&app.key, Some(&dev.id))?;
+            println!("{} → {}", app.name, dev.name);
+            Ok(())
+        }
+        Cmd::Reset { app } => {
+            let app = find_app(audio.as_mut(), &app)?;
+            audio.route(&app.key, None)?;
+            println!("{} → padrão do sistema", app.name);
+            Ok(())
+        }
+        Cmd::Gain { app, percent } => {
+            let app = find_app(audio.as_mut(), &app)?;
+            audio.set_gain(&app.key, percent / 100.0)?;
+            println!("{}: {percent:.0}%", app.name);
+            Ok(())
+        }
+    }
+}
+
+fn list(audio: &mut dyn AudioBackend) -> Result<()> {
+    let devices = audio.devices()?;
+    println!("Saídas:");
+    for (i, d) in devices.iter().enumerate() {
+        let mark = if d.is_default { " (padrão)" } else { "" };
+        println!("  [{i}] {}{mark}\n      {}", d.name, d.id);
+    }
+    println!("\nFontes:");
+    let apps = audio.apps()?;
+    if apps.is_empty() {
+        println!("  (nenhum app tocando)");
+    }
+    for (i, a) in apps.iter().enumerate() {
+        let on: Vec<&str> = a
+            .devices
+            .iter()
+            .map(|id| devices.iter().find(|d| &d.id == id).map_or(id.as_str(), |d| d.name.as_str()))
+            .collect();
+        let on = if on.is_empty() { "—".to_owned() } else { on.join(", ") };
+        println!("  [{i}] {} ({}, {} fluxo(s)) → {on}", a.name, a.key, a.streams);
+    }
+    Ok(())
+}
+
+fn pick<'a, T>(items: &'a [T], query: &str, what: &str, label: impl Fn(&T) -> [&str; 2]) -> Result<&'a T> {
+    if let Ok(i) = query.parse::<usize>() {
+        return items.get(i).ok_or_else(|| anyhow::anyhow!("no {what} with index {i}"));
+    }
+    let q = query.to_lowercase();
+    let hits: Vec<&T> = items
+        .iter()
+        .filter(|t| label(t).iter().any(|s| s.to_lowercase().contains(&q)))
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(one),
+        [] => bail!("no {what} matches {query:?} (see `ramal list`)"),
+        many => bail!(
+            "{query:?} matches {} {what}s: {} — be more specific or use the index",
+            many.len(),
+            many.iter().map(|t| label(t)[0]).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
+fn find_app(audio: &mut dyn AudioBackend, q: &str) -> Result<App> {
+    let apps = audio.apps()?;
+    // An exact key wins over substring matches.
+    if let Some(a) = apps.iter().find(|a| a.key == q) {
+        return Ok(a.clone());
+    }
+    Ok(pick(&apps, q, "app", |a| [a.name.as_str(), a.key.as_str()])?.clone())
+}
+
+fn find_device(audio: &mut dyn AudioBackend, q: &str) -> Result<Device> {
+    let devs = audio.devices()?;
+    if let Some(d) = devs.iter().find(|d| d.id == q) {
+        return Ok(d.clone());
+    }
+    Ok(pick(&devs, q, "device", |d| [d.name.as_str(), d.id.as_str()])?.clone())
+}
