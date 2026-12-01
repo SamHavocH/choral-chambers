@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Choral Chambers
+GenericName=Audio Router
+GenericName[pt_BR]=Roteador de áudio
+Comment=Choose which audio output each app plays on
+Comment[pt_BR]=Escolha em qual saída de áudio cada aplicativo toca
+Exec=choral-chambers
+Icon=choral-chambers
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;
+Keywords=audio;output;sink;route;pipewire;speaker;headphones;
+StartupWMClass=io.github.samhavoch.ChoralChambers

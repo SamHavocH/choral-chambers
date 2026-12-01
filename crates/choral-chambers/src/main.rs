@@ -38,6 +38,8 @@ fn poll(s: &mut State, _clock: f64, tx: &mut rune::Tx) -> bool {
 
 fn main() {
     let headless = std::env::args().any(|a| HEADLESS_FLAGS.contains(&a.as_str()));
+    // Matches packaging/<id>.desktop, so docks and taskbars show the app's icon on its window.
+    rune::set_app_id("io.github.samhavoch.ChoralChambers");
     let app = rune::App::new(spec());
     if !headless {
         let handle = app.handle();

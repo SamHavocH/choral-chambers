@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.samhavoch.ChoralChambers</id>
+  <name>Choral Chambers</name>
+  <summary>Choose which audio output each app plays on</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.samhavoch">
+    <name>SamHavocH</name>
+  </developer>
+  <description>
+    <p>
+      Every app playing sound becomes a box you drag to one of up to four
+      outputs, each with its own device and volume. Choices are remembered and
+      re-applied when an app plays again.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.samhavoch.ChoralChambers.desktop</launchable>
+  <url type="homepage">https://github.com/SamHavocH/choral-chambers</url>
+  <url type="bugtracker">https://github.com/SamHavocH/choral-chambers/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/SamHavocH/choral-chambers/main/docs/demo.png</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.1" date="2026-11-30"/>
+  </releases>
+</component>

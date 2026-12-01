@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- Choral Chambers icon: an arched brass window with a candle flame, on warm charcoal. -->
+  <defs>
+    <linearGradient id="stone" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a221b"/>
+      <stop offset="1" stop-color="#120f0c"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.56" r="0.42">
+      <stop offset="0" stop-color="#e0a54e" stop-opacity="0.55"/>
+      <stop offset="0.5" stop-color="#c98a3a" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#c98a3a" stop-opacity="0"/>
+    </radialGradient>
+    <!-- User-space units: a bounding-box gradient paints nothing on the straight lines. -->
+    <linearGradient id="brass" gradientUnits="userSpaceOnUse" x1="0" y1="36" x2="0" y2="216">
+      <stop offset="0" stop-color="#f0d08a"/>
+      <stop offset="1" stop-color="#b8893f"/>
+    </linearGradient>
+    <radialGradient id="flame" cx="0.5" cy="0.7" r="0.6">
+      <stop offset="0" stop-color="#fff4d6"/>
+      <stop offset="0.45" stop-color="#f3c46a"/>
+      <stop offset="1" stop-color="#d98a2b"/>
+    </radialGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#stone)"/>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#glow)"/>
+  <!-- Outer arch -->
+  <path d="M64 212 V112 Q64 52 128 36 Q192 52 192 112 V212" fill="none" stroke="url(#brass)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Mullions: the four outputs -->
+  <g stroke="url(#brass)" stroke-width="5" stroke-linecap="round" opacity="0.75">
+    <line x1="96" y1="96" x2="96" y2="212"/>
+    <line x1="160" y1="96" x2="160" y2="212"/>
+  </g>
+  <line x1="52" y1="212" x2="204" y2="212" stroke="url(#brass)" stroke-width="10" stroke-linecap="round"/>
+  <!-- Candle and flame -->
+  <rect x="118" y="160" width="20" height="46" rx="4" fill="#efe3c8"/>
+  <path d="M128 112 C141 128 143 142 128 154 C113 142 115 128 128 112 Z" fill="url(#flame)"/>
+</svg>
