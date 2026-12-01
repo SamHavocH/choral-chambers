@@ -4,7 +4,7 @@ members = ["crates/chambers-audio", "crates/chambers-cli", "crates/choral-chambe
 
 [workspace.package]
 edition = "2024"
-version = "0.1.2"
+version = "0.1.3"
 license = "MIT"
 
 # Release binaries ship without symbols (the Windows app was 58 MB with them),
