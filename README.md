@@ -207,6 +207,16 @@ GLIBC=2.35 packaging/appimage.sh         # 2.35 é o padrão
 Sem eles, o script usa o `cargo build` comum e avisa que o AppImage vai exigir a
 glibc da máquina onde foi gerado.
 
+### Release
+
+```sh
+packaging/release.sh
+# → target/dist/<versão>/: os dois .exe, o AppImage e SHA256SUMS.txt
+```
+
+Gera todos os arquivos do release e remove dos binários o caminho da máquina
+onde foram compilados (`--remap-path-prefix`).
+
 O AppImage não embute PipeWire, Wayland, xkbcommon nem drivers de vídeo. O
 PipeWire precisa falar o protocolo do serviço que está rodando, e os drivers são
 do sistema.
