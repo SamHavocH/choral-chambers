@@ -39,11 +39,20 @@ Baixe a versão mais recente em
 |---|---|
 | `choral-chambers.exe` | O app (Windows 10 21H2+ ou Windows 11, 64 bits). Não precisa instalar: é só abrir. |
 | `chambers.exe` | A ferramenta de linha de comando (veja [CLI](#cli)). |
+| `Choral_Chambers-<versão>-x86_64.AppImage` | O app para Linux (x86-64, glibc 2.35+: Ubuntu 22.04, Debian 12, Fedora 36 ou mais novos). |
 
 O executável não é assinado, então o Windows SmartScreen pode avisar na primeira
 vez. Para abrir, clique em *Mais informações* e depois em *Executar assim mesmo*.
 
-No Linux, compile a partir do código (veja [Compilar](#compilar)).
+No Linux, torne o AppImage executável e abra:
+
+```sh
+chmod +x Choral_Chambers-*-x86_64.AppImage
+./Choral_Chambers-*-x86_64.AppImage
+```
+
+O AppImage usa o PipeWire, o Wayland/X11 e o driver de vídeo do próprio sistema.
+Se a sua distribuição não tiver FUSE, rode com `--appimage-extract-and-run`.
 
 > **v0.1.0 é a primeira versão.** O roteamento foi testado no Linux (PipeWire),
 > mas no Windows ainda não foi testado em máquina real; só compila. Se algo
@@ -173,6 +182,34 @@ cargo build --release --target x86_64-pc-windows-gnu -p choral-chambers -p chamb
 ```
 
 O `.exe` gerado não depende de DLLs do mingw.
+
+### AppImage
+
+```sh
+packaging/appimage.sh
+# → target/appimage/Choral_Chambers-<versão>-x86_64.AppImage
+```
+
+O script compila o app, monta o AppDir (binário, `.desktop`, metainfo AppStream e
+ícone, de `packaging/`) e empacota com o `appimagetool`, que ele baixa sozinho.
+Precisa do `rsvg-convert` (librsvg) para o ícone.
+
+O AppImage só roda em sistemas com glibc igual ou mais nova que a usada para
+linkar. Para que ele rode em distribuições mais antigas, o script linka contra a
+glibc 2.35 usando o [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild)
+quando ele e o [Zig](https://ziglang.org) estão no `PATH`:
+
+```sh
+cargo install --locked cargo-zigbuild    # e o Zig: https://ziglang.org/download/
+GLIBC=2.35 packaging/appimage.sh         # 2.35 é o padrão
+```
+
+Sem eles, o script usa o `cargo build` comum e avisa que o AppImage vai exigir a
+glibc da máquina onde foi gerado.
+
+O AppImage não embute PipeWire, Wayland, xkbcommon nem drivers de vídeo. O
+PipeWire precisa falar o protocolo do serviço que está rodando, e os drivers são
+do sistema.
 
 ## Desenvolvimento
 

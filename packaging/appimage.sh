@@ -21,10 +21,29 @@ out="$root/target/appimage"
 appdir="$out/AppDir"
 id="io.github.samhavoch.ChoralChambers"
 
-if [[ -z "${SKIP_BUILD:-}" ]]; then
-  cargo build --release -p choral-chambers
+# The binary runs on systems with the glibc it was linked against or newer. With
+# cargo-zigbuild (and zig) on PATH it links against GLIBC (default 2.35: Ubuntu 22.04,
+# Debian 12 and newer); otherwise against this machine's glibc.
+glibc="${GLIBC:-2.35}"
+if command -v cargo-zigbuild >/dev/null && command -v zig >/dev/null; then
+  if [[ -z "${SKIP_BUILD:-}" ]]; then
+    # zig doesn't search the system library directory when targeting another glibc. Give
+    # the linker the two system libraries the app links, and nothing else from the host.
+    libs="$out/linklibs"
+    mkdir -p "$libs"
+    for pair in libpipewire-0.3:libpipewire-0.3.so xkbcommon:libxkbcommon.so; do
+      pc="${pair%%:*}" so="${pair#*:}"
+      ln -sf "$(pkg-config --variable=libdir "$pc")/$so" "$libs/$so"
+    done
+    RUSTFLAGS="${RUSTFLAGS:-} -L native=$libs" \
+      cargo zigbuild --release --target "x86_64-unknown-linux-gnu.$glibc" -p choral-chambers
+  fi
+  bin="$root/target/x86_64-unknown-linux-gnu/release/choral-chambers"
+else
+  echo "warning: cargo-zigbuild/zig not found; the AppImage needs this machine's glibc ($(ldd --version | head -1 | awk '{print $NF}')) or newer" >&2
+  [[ -n "${SKIP_BUILD:-}" ]] || cargo build --release -p choral-chambers
+  bin="$root/target/release/choral-chambers"
 fi
-bin="$root/target/release/choral-chambers"
 [[ -x "$bin" ]] || { echo "missing $bin" >&2; exit 1; }
 
 rm -rf "$appdir"
