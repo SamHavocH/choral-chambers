@@ -207,6 +207,24 @@ GLIBC=2.35 packaging/appimage.sh         # 2.35 é o padrão
 Sem eles, o script usa o `cargo build` comum e avisa que o AppImage vai exigir a
 glibc da máquina onde foi gerado.
 
+O AppImage não embute PipeWire, Wayland, xkbcommon nem drivers de vídeo. O
+PipeWire precisa falar o protocolo do serviço que está rodando, e os drivers são
+do sistema.
+
+### Ícone
+
+O ícone nasce de `packaging/icon.svg`. Depois de editá-lo, rode
+`packaging/icons.sh` (precisa de `rsvg-convert` e do Python com Pillow) para
+regenerar:
+
+- `packaging/choral-chambers.ico`, que o `build.rs` embute no `.exe` com os
+  dados de versão. O app o usa na barra de título, na barra de tarefas e no
+  Alt+Tab.
+- `crates/choral-chambers/assets/icon-256.png`, o ícone da janela no Linux
+  quando não há `.desktop` instalado (um AppImage sem integração, por exemplo).
+
+Os dois ficam versionados, então um build comum não precisa dessas ferramentas.
+
 ### Release
 
 ```sh
@@ -216,10 +234,6 @@ packaging/release.sh
 
 Gera todos os arquivos do release e remove dos binários o caminho da máquina
 onde foram compilados (`--remap-path-prefix`).
-
-O AppImage não embute PipeWire, Wayland, xkbcommon nem drivers de vídeo. O
-PipeWire precisa falar o protocolo do serviço que está rodando, e os drivers são
-do sistema.
 
 ## Desenvolvimento
 

@@ -40,6 +40,7 @@ fn main() {
     let headless = std::env::args().any(|a| HEADLESS_FLAGS.contains(&a.as_str()));
     // Matches packaging/<id>.desktop, so docks and taskbars show the app's icon on its window.
     rune::set_app_id("io.github.samhavoch.ChoralChambers");
+    set_window_icon();
     let app = rune::App::new(spec());
     if !headless {
         let handle = app.handle();
@@ -47,6 +48,20 @@ fn main() {
         handle.update(move |s, _| s.connect(tx));
     }
     app.run();
+}
+
+/// The icon on the window's title bar, taskbar button and Alt+Tab entry.
+fn set_window_icon() {
+    // The exe's own icon resource (build.rs embeds packaging/choral-chambers.ico as id 1).
+    #[cfg(windows)]
+    rune::set_app_icon_resource(1);
+    // Linux finds the icon through the desktop entry when one is installed; this covers an
+    // AppImage run without desktop integration (KWin and other compositors with
+    // xdg-toplevel-icon, and X11).
+    #[cfg(not(windows))]
+    if let Err(e) = rune::set_app_icon(include_bytes!("../assets/icon-256.png").as_slice()) {
+        eprintln!("window icon: {e}");
+    }
 }
 
 #[cfg(test)]
