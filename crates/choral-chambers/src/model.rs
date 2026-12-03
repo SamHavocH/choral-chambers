@@ -11,10 +11,14 @@ use std::{
     sync::mpsc::Sender,
 };
 
-use chambers_audio::{App, Device, Mirror};
+use chambers_audio::{App, Device, DspOutput, Mirror, dsp};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_LANES: usize = 4;
+
+/// Whether an app's own (main) audio gets its output's equalizer and delay. On
+/// Windows only echoes do: putting processing in an app's path needs a driver.
+pub const DSP_ON_ROUTES: bool = !cfg!(windows);
 
 /// Work for the audio thread.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +29,8 @@ pub enum Cmd {
     Gain { app: String, gain: f32 },
     /// The app's echoes: where else it plays, each at its output's volume.
     Mirrors { app: String, mirrors: Vec<Mirror> },
+    /// Every output with an equalizer or delay. Runs before routes that use them.
+    Dsp(Vec<DspOutput>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -33,6 +39,40 @@ pub struct Lane {
     /// Device id (PipeWire `node.name` / Windows endpoint id).
     pub device: Option<String>,
     pub volume: f32,
+    /// Equalizer band gains, dB ([`dsp::BANDS`] order).
+    #[serde(default)]
+    pub eq: [f32; 5],
+    /// Delay, ms, to line this output up with slower ones.
+    #[serde(default)]
+    pub delay_ms: f32,
+}
+
+impl Lane {
+    pub fn new(id: u32, device: Option<String>, volume: f32) -> Self {
+        Self { id, device, volume, eq: [0.0; 5], delay_ms: 0.0 }
+    }
+
+    /// The equalizer or delay changes the sound.
+    pub fn dsp_active(&self) -> bool {
+        dsp::is_active(&self.eq, self.delay_ms)
+    }
+
+    /// What routes and echoes to this output name: its DSP output when it processes
+    /// the sound, else its device.
+    pub fn target(&self) -> Option<String> {
+        let device = self.device.clone()?;
+        Some(if self.dsp_active() { dsp_key(self.id) } else { device })
+    }
+
+    /// Where an app routed here plays from the system's point of view.
+    fn route_target(&self) -> Option<String> {
+        if DSP_ON_ROUTES { self.target() } else { self.device.clone() }
+    }
+}
+
+/// The DSP output key (PipeWire: the virtual sink's `node.name`) for a lane.
+pub fn dsp_key(lane: u32) -> String {
+    format!("choral-chambers.lane.{lane}")
 }
 
 /// Where a dragged app can land. Attached to drop zones with `El::data`.
@@ -87,6 +127,8 @@ pub struct State {
     pub drag: Option<DragState>,
     /// Lane whose device picker is open.
     pub open_picker: Option<u32>,
+    /// Lane whose equalizer and delay panel is open.
+    pub tuning: Option<u32>,
     /// Context menu open: for which app, on its chip in which output (`None`: in
     /// Sources), and where.
     pub menu: Option<(String, Option<u32>, rune::PointerPress)>,
@@ -146,8 +188,38 @@ impl State {
         }
     }
 
+    /// The audio thread is ready: first set up the outputs' processing, so routes to it land.
     pub fn connect(&mut self, tx: Sender<Cmd>) {
         self.cmds = Some(tx);
+        self.send_dsp();
+    }
+
+    /// Every output whose equalizer or delay is in use.
+    pub fn dsp_outputs(&self) -> Vec<DspOutput> {
+        self.lanes
+            .iter()
+            .filter(|l| l.dsp_active())
+            .filter_map(|l| {
+                Some(DspOutput { key: dsp_key(l.id), device: l.device.clone()?, eq_db: l.eq, delay_ms: l.delay_ms })
+            })
+            .collect()
+    }
+
+    fn send_dsp(&mut self) {
+        let outputs = self.dsp_outputs();
+        self.send(Cmd::Dsp(outputs));
+    }
+
+    /// Re-send where the lane's apps and echoes play (its target changed).
+    fn retarget(&mut self, lane: u32) {
+        let (main, echo) = self.split_by_role(lane);
+        let target = self.lane(lane).and_then(Lane::route_target);
+        for app in main {
+            self.send(Cmd::Route { app, device: target.clone() });
+        }
+        for app in echo {
+            self.send_mirrors(&app);
+        }
     }
 
     fn send(&mut self, cmd: Cmd) {
@@ -220,7 +292,7 @@ impl State {
             .iter()
             .find(|d| !self.lanes.iter().any(|l| l.device.as_deref() == Some(&d.id)))
             .map(|d| d.id.clone());
-        self.lanes.push(Lane { id, device, volume: 1.0 });
+        self.lanes.push(Lane::new(id, device, 1.0));
         self.save();
     }
 
@@ -232,9 +304,16 @@ impl State {
         for app in apps {
             self.place(&app, Some(id), None, false);
         }
+        let had_dsp = self.lane(id).is_some_and(Lane::dsp_active);
         self.lanes.retain(|l| l.id != id);
         if self.open_picker == Some(id) {
             self.open_picker = None;
+        }
+        if self.tuning == Some(id) {
+            self.tuning = None;
+        }
+        if had_dsp {
+            self.send_dsp();
         }
         self.save();
     }
@@ -301,8 +380,8 @@ impl State {
             let main = new.first().and_then(|id| self.lane(*id)).cloned();
             match main {
                 Some(l) => {
-                    if let Some(dev) = l.device {
-                        self.send(Cmd::Route { app: app.into(), device: Some(dev) });
+                    if let Some(target) = l.route_target() {
+                        self.send(Cmd::Route { app: app.into(), device: Some(target) });
                     }
                     self.send(Cmd::Gain { app: app.into(), gain: l.volume });
                 }
@@ -324,7 +403,7 @@ impl State {
             .iter()
             .skip(1)
             .filter_map(|id| self.lane(*id))
-            .filter_map(|l| Some(Mirror { device: l.device.clone()?, gain: l.volume }))
+            .filter_map(|l| Some(Mirror { device: l.target()?, gain: l.volume }))
             .collect()
     }
 
@@ -361,14 +440,61 @@ impl State {
             return;
         }
         self.lanes[i].device = Some(device.to_owned());
-        let (main, echo) = self.split_by_role(lane);
-        for app in main {
-            self.send(Cmd::Route { app, device: Some(device.to_owned()) });
+        if self.lanes[i].dsp_active() {
+            // The output's processing now plays on the new device.
+            self.send_dsp();
         }
-        for app in echo {
-            self.send_mirrors(&app);
-        }
+        self.retarget(lane);
         self.save();
+    }
+
+    /// One equalizer band, dB. `done` is false while the slider is still moving.
+    pub fn set_lane_eq(&mut self, lane: u32, band: usize, db: f32, done: bool) {
+        if band >= dsp::BANDS.len() {
+            return;
+        }
+        // Half-dB steps.
+        let db = (db.clamp(*dsp::GAIN_DB.start(), *dsp::GAIN_DB.end()) * 2.0).round() / 2.0;
+        self.change_dsp(lane, |l| l.eq[band] = db, done);
+    }
+
+    /// The output's delay, ms.
+    pub fn set_lane_delay(&mut self, lane: u32, ms: f32, done: bool) {
+        let ms = ms.clamp(*dsp::DELAY_MS.start(), *dsp::DELAY_MS.end()).round();
+        self.change_dsp(lane, |l| l.delay_ms = ms, done);
+    }
+
+    /// Flat equalizer, no delay.
+    pub fn reset_lane_dsp(&mut self, lane: u32) {
+        self.change_dsp(
+            lane,
+            |l| {
+                l.eq = [0.0; 5];
+                l.delay_ms = 0.0;
+            },
+            true,
+        );
+    }
+
+    fn change_dsp(&mut self, lane: u32, f: impl FnOnce(&mut Lane), done: bool) {
+        let Some(i) = self.lane_index(lane) else { return };
+        let before = self.lanes[i].clone();
+        f(&mut self.lanes[i]);
+        if self.lanes[i] == before {
+            return;
+        }
+        self.send_dsp();
+        if before.dsp_active() != self.lanes[i].dsp_active() {
+            // Turned on or off: the output's apps and echoes go through it, or around it.
+            self.retarget(lane);
+        }
+        if done {
+            self.save();
+        }
+    }
+
+    pub fn toggle_tuning(&mut self, lane: u32) {
+        self.tuning = if self.tuning == Some(lane) { None } else { Some(lane) };
     }
 
     /// `done` is false while the slider is still being dragged.
@@ -399,10 +525,10 @@ impl State {
         for app in &self.apps {
             seen.insert(app.key.clone(), app.streams);
             let Some(lane) = self.main_lane(&app.key).and_then(|id| self.lane(id)) else { continue };
-            if let Some(dev) = &lane.device {
+            if let (Some(dev), Some(target)) = (&lane.device, lane.route_target()) {
                 let present = self.devices.iter().any(|d| &d.id == dev);
-                if present && !app.devices.iter().any(|d| d == dev) {
-                    cmds.push(Cmd::Route { app: app.key.clone(), device: Some(dev.clone()) });
+                if present && !app.devices.iter().any(|d| *d == target) {
+                    cmds.push(Cmd::Route { app: app.key.clone(), device: Some(target) });
                 }
             }
             if self.seen_streams.get(&app.key) != Some(&app.streams) {
@@ -710,6 +836,90 @@ mod tests {
         back.restore(serde_json::from_slice(&json).unwrap());
         assert_eq!(back.routes, s.routes);
         assert_eq!(back.lanes, s.lanes);
+    }
+
+    #[test]
+    fn turning_on_an_equalizer_sends_its_output_first_then_reroutes_through_it() {
+        let mut s = state();
+        s.place("discord", None, Some(1), false); // discord's main is 1 already
+        s.place("game", None, Some(1), true); // game echoes in 1
+        s.outbox.clear();
+        s.set_lane_eq(1, 2, 4.0, true);
+        let key = dsp_key(1);
+        let dev = device(&s, 1);
+        assert_eq!(
+            s.outbox[0],
+            Cmd::Dsp(vec![DspOutput { key: key.clone(), device: dev, eq_db: [0.0, 0.0, 4.0, 0.0, 0.0], delay_ms: 0.0 }])
+        );
+        let want_route = if DSP_ON_ROUTES { key.clone() } else { device(&s, 1) };
+        assert!(s.outbox.contains(&Cmd::Route { app: "discord".into(), device: Some(want_route) }));
+        assert!(s.outbox.iter().any(|c| matches!(c, Cmd::Mirrors { app, mirrors }
+            if app == "game" && mirrors[0].device == key)));
+    }
+
+    #[test]
+    fn moving_a_slider_while_active_only_updates_the_processing() {
+        let mut s = state();
+        s.set_lane_delay(1, 100.0, true);
+        s.outbox.clear();
+        s.set_lane_delay(1, 140.4, false);
+        assert_eq!(s.outbox.len(), 1);
+        assert!(matches!(&s.outbox[0], Cmd::Dsp(o) if o[0].delay_ms == 140.0));
+    }
+
+    #[test]
+    fn resetting_goes_back_to_the_device() {
+        let mut s = state();
+        s.set_lane_delay(1, 80.0, true);
+        s.set_lane_eq(1, 0, 3.0, true);
+        s.outbox.clear();
+        s.reset_lane_dsp(1);
+        assert_eq!(s.outbox[0], Cmd::Dsp(vec![]));
+        assert!(s.outbox.contains(&Cmd::Route { app: "discord".into(), device: Some(device(&s, 1)) }));
+        assert!(!s.lane(1).unwrap().dsp_active());
+    }
+
+    #[test]
+    fn eq_and_delay_are_clamped_and_stepped() {
+        let mut s = state();
+        s.set_lane_eq(2, 4, 20.0, true);
+        s.set_lane_eq(2, 0, -3.26, true);
+        s.set_lane_delay(2, 9000.0, true);
+        let l = s.lane(2).unwrap();
+        assert_eq!(l.eq, [-3.5, 0.0, 0.0, 0.0, 12.0]);
+        assert_eq!(l.delay_ms, 500.0);
+        s.set_lane_eq(2, 9, 3.0, true); // no such band: ignored
+    }
+
+    #[test]
+    fn an_active_lane_whose_app_drifted_to_the_bare_device_is_rerouted() {
+        let mut s = state();
+        s.set_lane_delay(1, 50.0, true);
+        s.outbox.clear();
+        let devices = s.devices.clone();
+        let apps = s.apps.clone(); // discord still reports the bare headphones
+        s.apply_snapshot(devices, apps);
+        let rerouted = s.outbox.contains(&Cmd::Route { app: "discord".into(), device: Some(dsp_key(1)) });
+        assert_eq!(rerouted, DSP_ON_ROUTES);
+    }
+
+    #[test]
+    fn connecting_sends_the_processing_before_anything_else() {
+        let mut s = state();
+        s.set_lane_eq(3, 1, 2.0, true);
+        s.outbox.clear();
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.connect(tx);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Dsp(o)) if o.len() == 1 && o[0].key == dsp_key(3)));
+    }
+
+    #[test]
+    fn settings_without_eq_or_delay_still_load() {
+        let old = r#"{"lanes":[{"id":1,"device":"a","volume":1.0}],"routes":{"x":[1]}}"#;
+        let mut s = State::default();
+        s.restore(serde_json::from_str(old).unwrap());
+        assert_eq!(s.lane(1).unwrap().eq, [0.0; 5]);
+        assert!(!s.lane(1).unwrap().dsp_active());
     }
 
     #[test]

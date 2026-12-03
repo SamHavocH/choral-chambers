@@ -37,7 +37,10 @@ use windows::{
     core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PWSTR},
 };
 
-use crate::{App, AudioBackend, Device, Mirror, wasapi_mirror::MirrorThread};
+use crate::{
+    App, AudioBackend, Device, DspOutput, Mirror,
+    wasapi_mirror::{MirrorThread, SharedDsp},
+};
 
 /// Declares one IAudioPolicyConfig variant. The vtable is the same in both;
 /// only the IID differs. The first 19 methods are unused here.
@@ -144,8 +147,10 @@ pub struct WasapiBackend {
     policy: Option<Policy>,
     /// Mirrors wanted per app key.
     want: HashMap<String, Vec<Mirror>>,
-    /// Running mirrors by (captured process id, device id).
+    /// Running mirrors by (captured process id, target: a device id or DSP key).
     mirrors: HashMap<(u32, String), MirrorThread>,
+    /// DSP outputs by key: their device and settings, shared with mirror threads.
+    dsp: HashMap<String, (String, SharedDsp)>,
     warnings: Arc<Mutex<Vec<String>>>,
 }
 
@@ -161,6 +166,7 @@ impl WasapiBackend {
                 policy: Policy::load(),
                 want: HashMap::new(),
                 mirrors: HashMap::new(),
+                dsp: HashMap::new(),
                 warnings: Arc::default(),
             })
         }
@@ -205,6 +211,14 @@ impl WasapiBackend {
     /// Make the running mirror threads match `want` for the sessions playing now. One
     /// mirror per app and device, capturing the app's first session's process tree
     /// (capturing two processes of one tree would play it twice).
+    /// A route or mirror target: a device id, or a DSP output key (its device and settings).
+    fn resolve(&self, target: &str) -> (String, Option<SharedDsp>) {
+        match self.dsp.get(target) {
+            Some((device, shared)) => (device.clone(), Some(shared.clone())),
+            None => (target.to_owned(), None),
+        }
+    }
+
     fn reconcile_mirrors(&mut self) -> Result<()> {
         let sessions = self.sessions()?;
         let mut wanted: HashMap<(u32, String), f32> = HashMap::new();
@@ -216,13 +230,19 @@ impl WasapiBackend {
         }
         // Stop unwanted ones and ones whose thread ended (it left a warning); the
         // latter restart below only if still wanted, at most once per refresh.
-        self.mirrors.retain(|k, t| wanted.contains_key(k) && !t.is_finished());
-        for ((pid, device), gain) in wanted {
-            match self.mirrors.get(&(pid, device.clone())) {
+        // A DSP output moved to another device: its threads restart on the new one.
+        let resolved: HashMap<String, (String, Option<SharedDsp>)> =
+            wanted.keys().map(|(_, t)| (t.clone(), self.resolve(t))).collect();
+        self.mirrors.retain(|k, t| {
+            wanted.contains_key(k) && !t.is_finished() && resolved.get(&k.1).is_some_and(|(d, _)| d == t.device())
+        });
+        for ((pid, target), gain) in wanted {
+            match self.mirrors.get(&(pid, target.clone())) {
                 Some(t) => t.set_gain(gain),
                 None => {
-                    let t = MirrorThread::start(pid, device.clone(), gain, self.warnings.clone());
-                    self.mirrors.insert((pid, device), t);
+                    let (device, dsp) = resolved[&target].clone();
+                    let t = MirrorThread::start(pid, device, gain, dsp, self.warnings.clone());
+                    self.mirrors.insert((pid, target), t);
                 }
             }
         }
@@ -276,6 +296,10 @@ impl AudioBackend for WasapiBackend {
     }
 
     fn route(&mut self, app_key: &str, device_id: Option<&str>) -> Result<()> {
+        // A DSP output's processing can't sit in an app's own path on Windows (that needs
+        // a driver); the app goes straight to the output's device.
+        let device = device_id.map(|t| self.resolve(t).0);
+        let device_id = device.as_deref();
         if let Some(dev) = device_id {
             if !self.devices()?.iter().any(|d| d.id == dev) {
                 bail!("no output device {dev:?}");
@@ -312,6 +336,24 @@ impl AudioBackend for WasapiBackend {
             self.want.insert(app_key.to_owned(), mirrors.to_vec());
         }
         self.reconcile_mirrors()
+    }
+
+    fn set_dsp(&mut self, outputs: &[DspOutput]) -> Result<()> {
+        let mut next = HashMap::new();
+        for o in outputs.iter().cloned().map(DspOutput::clamped) {
+            // Keep the shared settings of an output that stays, so its threads follow.
+            let shared = self.dsp.remove(&o.key).map(|(_, s)| s).unwrap_or_default();
+            if let Ok(mut s) = shared.lock() {
+                *s = (o.eq_db, o.delay_ms);
+            }
+            next.insert(o.key, (o.device, shared));
+        }
+        self.dsp = next;
+        self.reconcile_mirrors()
+    }
+
+    fn dsp_on_routes(&self) -> bool {
+        false
     }
 
     fn take_warnings(&mut self) -> Vec<String> {

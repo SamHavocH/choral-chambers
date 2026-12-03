@@ -24,6 +24,7 @@ fn spec() -> AppSpec<State> {
             ("demo", demo::fill),
             ("dragging", demo::dragging),
             ("echoing", demo::echoing),
+            ("tuning", demo::tuning),
             ("empty", demo::empty),
         ],
         poll: Some(poll),
@@ -124,5 +125,41 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.lanes.len(), 4);
         assert!(rt.find("add-lane").is_none(), "no add button at the limit");
+    }
+
+    fn click(rt: &mut rune::Runtime<State>, key: &str) {
+        let (x, y) = center(rt, key);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn the_tuning_row_opens_the_equalizer_and_reset_clears_it() {
+        let mut rt = runtime(demo::fill);
+        assert!(rt.find("tuning-1").is_none());
+        click(&mut rt, "tune-1");
+        assert_eq!(rt.state.tuning, Some(1));
+        for i in 0..5 {
+            assert!(rt.find(&format!("eq-1-{i}")).is_some(), "band {i} slider");
+        }
+        assert!(rt.find("delay-1").is_some());
+
+        rt.update(|s, _| {
+            s.set_lane_eq(1, 2, 4.0, true);
+            s.set_lane_delay(1, 120.0, true);
+        });
+        rt.frame(0.0);
+        let shown = |rt: &rune::Runtime<State>, key: &str| {
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.text)
+        };
+        assert_eq!(shown(&rt, "eq-text-1-2").as_deref(), Some("+4 dB"));
+        assert_eq!(shown(&rt, "delay-text-1").as_deref(), Some("120 ms"));
+
+        click(&mut rt, "tune-reset-1");
+        assert!(!rt.state.lane(1).unwrap().dsp_active());
+        click(&mut rt, "tune-1");
+        assert_eq!(rt.state.tuning, None);
     }
 }

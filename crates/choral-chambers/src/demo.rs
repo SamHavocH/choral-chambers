@@ -20,9 +20,9 @@ pub fn fill(s: &mut State) {
         dev("bt-headset", "Headset Bluetooth", false),
     ];
     s.lanes = vec![
-        Lane { id: 1, device: Some("usb-headphones".into()), volume: 0.8 },
-        Lane { id: 2, device: Some("hdmi-monitor".into()), volume: 0.55 },
-        Lane { id: 3, device: Some("spdif-speakers".into()), volume: 1.0 },
+        Lane::new(1, Some("usb-headphones".into()), 0.8),
+        Lane::new(2, Some("hdmi-monitor".into()), 0.55),
+        Lane::new(3, Some("spdif-speakers".into()), 1.0),
     ];
     s.apps = vec![
         app("discord", "Discord", 1, "usb-headphones"),
@@ -58,6 +58,17 @@ pub fn echoing(s: &mut State) {
 pub fn empty(s: &mut State) {
     *s = State::default();
     s.devices = vec![dev("usb-headphones", "Fone USB", true)];
-    s.lanes = vec![Lane { id: 1, device: Some("usb-headphones".into()), volume: 1.0 }];
+    s.lanes = vec![Lane::new(1, Some("usb-headphones".into()), 1.0)];
     s.connected = true;
+}
+
+/// `demo` with the first output's equalizer and delay panel open: its headphones
+/// play 120 ms late to line up with a slower Bluetooth echo.
+pub fn tuning(s: &mut State) {
+    fill(s);
+    if let Some(l) = s.lanes.iter_mut().find(|l| l.id == 1) {
+        l.eq = [2.0, 0.0, -1.5, 1.0, 3.0];
+        l.delay_ms = 120.0;
+    }
+    s.tuning = Some(1);
 }

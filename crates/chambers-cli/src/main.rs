@@ -2,7 +2,7 @@
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use chambers_audio::{App, AudioBackend, Device, Mirror};
+use chambers_audio::{App, AudioBackend, Device, DspOutput, Mirror};
 
 #[derive(Parser)]
 #[command(name = "chambers", about = "Route each app's audio to an output device")]
@@ -28,6 +28,20 @@ enum Cmd {
         /// The copy's volume, 0–100.
         #[arg(long, default_value_t = 100.0)]
         percent: f32,
+        /// Stop after this many seconds (0: until Ctrl+C).
+        #[arg(long, default_value_t = 0)]
+        seconds: u64,
+    },
+    /// Play an app through an equalizer and delay on a device, while this runs.
+    Dsp {
+        app: String,
+        device: String,
+        /// Five band gains in dB (80 Hz, 250 Hz, 1 kHz, 4 kHz, 10 kHz), comma separated.
+        #[arg(long, value_delimiter = ',', default_value = "0,0,0,0,0")]
+        eq: Vec<f32>,
+        /// Delay in milliseconds.
+        #[arg(long, default_value_t = 0.0)]
+        delay: f32,
         /// Stop after this many seconds (0: until Ctrl+C).
         #[arg(long, default_value_t = 0)]
         seconds: u64,
@@ -69,6 +83,28 @@ fn main() -> Result<()> {
                     eprintln!("{w}");
                 }
             }
+            Ok(())
+        }
+        Cmd::Dsp { app, device, eq, delay, seconds } => {
+            let eq: [f32; 5] =
+                eq.try_into().map_err(|v: Vec<f32>| anyhow::anyhow!("--eq takes 5 gains, got {}", v.len()))?;
+            let app = find_app(audio.as_mut(), &app)?;
+            let dev = find_device(audio.as_mut(), &device)?;
+            let key = "choral-chambers.cli".to_owned();
+            audio.set_dsp(&[DspOutput { key: key.clone(), device: dev.id.clone(), eq_db: eq, delay_ms: delay }])?;
+            audio.route(&app.key, Some(&key))?;
+            println!("{} → {} com EQ {eq:?} dB, atraso {delay} ms", app.name, dev.name);
+            if !audio.dsp_on_routes() {
+                eprintln!("aviso: neste sistema o EQ e o atraso só valem para ecos; o app vai direto ao dispositivo");
+            }
+            let until = (seconds > 0).then(|| std::time::Instant::now() + std::time::Duration::from_secs(seconds));
+            while until.is_none_or(|t| std::time::Instant::now() < t) {
+                audio.pump(std::time::Duration::from_millis(50));
+                for w in audio.take_warnings() {
+                    eprintln!("{w}");
+                }
+            }
+            audio.route(&app.key, None)?;
             Ok(())
         }
         Cmd::Gain { app, percent } => {

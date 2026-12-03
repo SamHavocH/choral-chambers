@@ -20,6 +20,8 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow};
+
+use crate::dsp::Processor;
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
@@ -41,31 +43,45 @@ const CHANNELS: u16 = 2;
 /// The queue between capture and render holds at most this much audio.
 const MAX_QUEUE: usize = (RATE as usize / 10) * CHANNELS as usize;
 
+/// An output's equalizer gains (dB) and delay (ms), shared with the threads that play it.
+pub type SharedDsp = Arc<Mutex<([f32; 5], f32)>>;
+
 /// A running mirror. Dropping it stops the thread.
 pub struct MirrorThread {
+    device: String,
     gain: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl MirrorThread {
-    /// Start copying `pid`'s audio to the render endpoint `device`. Problems are pushed
-    /// to `warnings` from the thread.
-    pub fn start(pid: u32, device: String, gain: f32, warnings: Arc<Mutex<Vec<String>>>) -> Self {
+    /// Start copying `pid`'s audio to the render endpoint `device`, through `dsp` if
+    /// given. Problems are pushed to `warnings` from the thread.
+    pub fn start(
+        pid: u32,
+        device: String,
+        gain: f32,
+        dsp: Option<SharedDsp>,
+        warnings: Arc<Mutex<Vec<String>>>,
+    ) -> Self {
         let gain = Arc::new(AtomicU32::new(gain.to_bits()));
         let stop = Arc::new(AtomicBool::new(false));
-        let (g, s) = (gain.clone(), stop.clone());
+        let (g, s, d) = (gain.clone(), stop.clone(), device.clone());
         let thread = std::thread::Builder::new()
             .name(format!("chambers-mirror-{pid}"))
             .spawn(move || {
-                if let Err(e) = run(pid, &device, &g, &s) {
+                if let Err(e) = run(pid, &d, &g, dsp.as_ref(), &s) {
                     if let Ok(mut w) = warnings.lock() {
                         w.push(format!("Não foi possível tocar em mais uma saída: {e:#}"));
                     }
                 }
             })
             .ok();
-        Self { gain, stop, thread }
+        Self { device, gain, stop, thread }
+    }
+
+    pub fn device(&self) -> &str {
+        &self.device
     }
 
     pub fn set_gain(&self, gain: f32) {
@@ -162,7 +178,8 @@ impl Drop for Event {
     }
 }
 
-fn run(pid: u32, device: &str, gain: &AtomicU32, stop: &AtomicBool) -> Result<()> {
+fn run(pid: u32, device: &str, gain: &AtomicU32, dsp: Option<&SharedDsp>, stop: &AtomicBool) -> Result<()> {
+    let mut processor = dsp.map(|_| Processor::new(RATE, CHANNELS as usize));
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().context("CoInitializeEx")?;
     struct Com;
     impl Drop for Com {
@@ -250,7 +267,17 @@ fn run(pid: u32, device: &str, gain: &AtomicU32, stop: &AtomicBool) -> Result<()
             // SAFETY: GetBuffer returned room for `frames` frames of our format.
             let out = unsafe { std::slice::from_raw_parts_mut(out as *mut f32, frames * ch) };
             for (o, s) in out.iter_mut().zip(queue.drain(..frames * ch)) {
-                *o = s * g;
+                *o = s;
+            }
+            if let (Some(p), Some(shared)) = (processor.as_mut(), dsp) {
+                // Never wait on the UI thread here: keep the last settings if it holds the lock.
+                if let Ok(settings) = shared.try_lock() {
+                    p.set(settings.0, settings.1);
+                }
+                p.process(out);
+            }
+            for o in out.iter_mut() {
+                *o *= g;
             }
             unsafe { render_client.ReleaseBuffer(frames as u32, 0) }?;
         }

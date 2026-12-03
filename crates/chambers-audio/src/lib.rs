@@ -14,6 +14,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 
+pub mod dsp;
+pub use dsp::DspOutput;
+
 #[cfg(target_os = "linux")]
 mod pipewire;
 #[cfg(windows)]
@@ -65,6 +68,15 @@ pub trait AudioBackend {
     /// previous mirrors; an empty slice stops them. Remembered while the app isn't
     /// playing, and applied when it plays again.
     fn set_mirrors(&mut self, app_key: &str, mirrors: &[Mirror]) -> Result<()>;
+    /// The outputs with an equalizer or delay. Replaces the previous set. A route
+    /// or mirror whose device id is a [`DspOutput::key`] plays through that output's
+    /// processing on its device (Windows: mirrors only; a route to it goes straight
+    /// to the device). Call it before routing to a new key.
+    fn set_dsp(&mut self, outputs: &[DspOutput]) -> Result<()>;
+    /// Whether routes (not only mirrors) to a DSP output get its processing.
+    fn dsp_on_routes(&self) -> bool {
+        true
+    }
     /// Background work for up to `timeout` (PipeWire runs its loop here).
     fn pump(&mut self, timeout: Duration) {
         std::thread::sleep(timeout);

@@ -6,10 +6,12 @@ use std::f32::consts::FRAC_PI_2;
 
 use chambers_audio::App;
 use rune::{Cx, Drag, El, Phase, PointerPress, Tx, col, el, row, text, tok};
-use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, MenuItem, Select, Slider, context_menu};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, MenuItem, Select, Slider, context_menu,
+};
 
 use crate::{
-    model::{MAX_LANES, State, Target},
+    model::{DSP_ON_ROUTES, Lane, MAX_LANES, State, Target},
     theme::{Look, look, roman},
 };
 
@@ -240,7 +242,11 @@ fn lane_view(s: &State, cx: &mut Cx<State>, l: &Look, layer: &mut Vec<El>, id: u
         .child(title)
         .child(picker)
         .child(volume)
-        .child(el().h(4.0));
+        .child(tuning_toggle(s, l, lane, n));
+    if s.tuning == Some(id) {
+        p = p.child(tuning_panel(l, lane, n, lane_w));
+    }
+    p = p.child(el().h(4.0));
     let mut any = false;
     for app in s.apps_in(id) {
         any = true;
@@ -250,6 +256,123 @@ fn lane_view(s: &State, cx: &mut Cx<State>, l: &Look, layer: &mut Vec<El>, id: u
         p = p.child(empty_hint(l, "Solte apps aqui"));
     }
     p
+}
+
+/// "+3 dB", "−1.5 dB", "0 dB".
+fn fmt_db(db: f32) -> String {
+    if db.abs() < 0.05 {
+        "0 dB".into()
+    } else {
+        let s = format!("{:+.1}", db).replace(".0", "").replace('-', "−");
+        format!("{s} dB")
+    }
+}
+
+fn band_name(freq: f32) -> String {
+    if freq >= 1000.0 { format!("{} kHz", freq / 1000.0) } else { format!("{freq} Hz") }
+}
+
+/// The row that opens an output's equalizer and delay, saying what is set.
+fn tuning_toggle(s: &State, l: &Look, lane: &Lane, n: usize) -> El {
+    let id = lane.id;
+    let open = s.tuning == Some(id);
+    let eq_on = lane.eq.iter().any(|g| g.abs() >= 0.05);
+    let summary = match (eq_on, lane.delay_ms >= 0.5) {
+        (false, false) => "Equalizador e atraso".to_owned(),
+        (true, false) => "EQ".to_owned(),
+        (false, true) => format!("Atraso {:.0} ms", lane.delay_ms),
+        (true, true) => format!("EQ · atraso {:.0} ms", lane.delay_ms),
+    };
+    let active = lane.dsp_active();
+    row()
+        .key(format!("tune-{id}"))
+        .w_full()
+        .h(28.0)
+        .padding(6.0)
+        .items_center()
+        .justify_between()
+        .radius(6.0)
+        .hover_fill(l.panel_hi)
+        .role("button")
+        .label(format!("Equalizador e atraso da saída {n}: {summary}"))
+        .expanded(open)
+        .focusable(true)
+        .on_press(move |s: &mut State| s.toggle_tuning(id))
+        .child(text(summary).font(l.k.ty.small).color(if active { l.gold } else { l.k.c.text_muted }))
+        .child(text(if open { "▴" } else { "▾" }).font(l.k.ty.small).color(l.k.c.text_faint))
+}
+
+/// Five band sliders, the delay, and a reset.
+fn tuning_panel(l: &Look, lane: &Lane, n: usize, lane_w: f32) -> El {
+    let k = &l.k;
+    let id = lane.id;
+    const LABEL_W: f32 = 46.0;
+    const VALUE_W: f32 = 50.0;
+    // Lane padding 14 × 2, panel padding 8 × 2, two gaps of 6.
+    let slider_w = (lane_w - 28.0 - 16.0 - LABEL_W - VALUE_W - 12.0).max(60.0);
+    let line = |name: String, slider: El, value: String, key: String| {
+        row()
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .child(text(name).font(k.ty.small).color(k.c.text_muted).w(LABEL_W))
+            .child(slider)
+            .child(text(value).key(key).font(k.ty.small).color(k.c.text_base).w(VALUE_W))
+    };
+    let mut p = col()
+        .key(format!("tuning-{id}"))
+        .w_full()
+        .gap(2.0)
+        .padding(8.0)
+        .radius(8.0)
+        .fill(l.chip)
+        .border(1.0, l.brass);
+    for (i, band) in chambers_audio::dsp::BANDS.iter().enumerate() {
+        let g = lane.eq[i];
+        let name = band_name(band.freq);
+        let slider = Slider::new(format!("eq-{id}-{i}"), g)
+            .range(chambers_audio::dsp::GAIN_DB)
+            .step(0.5)
+            .label(format!("{name} na saída {n}"))
+            .hide_label()
+            .value_text(fmt_db(g))
+            .control_size(ControlSize::Small)
+            .width(slider_w)
+            .on_change(move |s: &mut State, v: f32, done: bool| s.set_lane_eq(id, i, v, done))
+            .build(k);
+        p = p.child(line(name, slider, fmt_db(g), format!("eq-text-{id}-{i}")));
+    }
+    let delay = Slider::new(format!("delay-{id}"), lane.delay_ms)
+        .range(chambers_audio::dsp::DELAY_MS)
+        .step(1.0)
+        .label(format!("Atraso da saída {n}"))
+        .hide_label()
+        .value_text(format!("{:.0} ms", lane.delay_ms))
+        .control_size(ControlSize::Small)
+        .width(slider_w)
+        .on_change(move |s: &mut State, v: f32, done: bool| s.set_lane_delay(id, v, done))
+        .build(k);
+    p = p.child(el().h(4.0)).child(line(
+        "Atraso".into(),
+        delay,
+        format!("{:.0} ms", lane.delay_ms),
+        format!("delay-text-{id}"),
+    ));
+    let hint = if DSP_ON_ROUTES {
+        text("Atrase a saída que chega antes.").font(k.ty.small).color(k.c.text_faint)
+    } else {
+        text("No Windows: só nos ecos daqui.").font(k.ty.small).color(l.candle)
+    };
+    p.child(el().h(4.0)).child(hint.w_full()).child(
+        row().w_full().justify_end().child(
+            Button::new("Zerar")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| s.reset_lane_dsp(id))
+                .build(k)
+                .key(format!("tune-reset-{id}")),
+        ),
+    )
 }
 
 fn add_lane(l: &Look) -> El {

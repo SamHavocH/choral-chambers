@@ -12,6 +12,11 @@
 //!   the stream's output to it as well as to its own sink) and its playback side
 //!   targets the mirror device; the mirror's gain is the playback node's
 //!   `Props:volume`. They live as long as this process.
+//! - DSP outputs: one `libpipewire-module-filter-chain` per output, also in this
+//!   process: a virtual `Audio/Sink` named by the output's key (builtin biquads
+//!   then a delay, copied per channel) whose playback side targets the device.
+//!   Routes and mirrors to the key land in it. Changes go to the sink node as
+//!   `Props:params`, so the graph isn't rebuilt while a slider moves.
 
 use std::{
     cell::{Cell, RefCell},
@@ -26,11 +31,73 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use pipewire as pw;
 use pw::{permissions::PermissionFlags, registry::GlobalObject, spa, types::ObjectType};
 
-use crate::{App, AudioBackend, Device, Mirror};
+use crate::{
+    App, AudioBackend, Device, Mirror,
+    dsp::{BANDS, BandKind, DELAY_MS, DspOutput},
+};
 
-/// `node.name` prefix of the loopback nodes this backend makes, so they never
-/// show up as apps.
+/// `node.name` prefix of every node this process makes (mirrors, DSP outputs and
+/// their streams), so they never show up as apps or devices.
+const OWN_PREFIX: &str = "choral-chambers.";
+/// `node.name` prefix of the mirror loopbacks.
 const MIRROR_PREFIX: &str = "choral-chambers.mirror.";
+
+/// A running filter-chain for one DSP output.
+struct DspSink {
+    module: NonNull<pw::sys::pw_impl_module>,
+    device: String,
+    /// Settings last sent to the sink; `None` until its node took them.
+    applied: Option<([f32; 5], f32)>,
+    want: ([f32; 5], f32),
+}
+
+fn is_own(g: &Global) -> bool {
+    g.prop("node.name").is_some_and(|n| n.starts_with(OWN_PREFIX))
+}
+
+fn band_label(kind: BandKind) -> &'static str {
+    match kind {
+        BandKind::LowShelf => "bq_lowshelf",
+        BandKind::Peaking => "bq_peaking",
+        BandKind::HighShelf => "bq_highshelf",
+    }
+}
+
+/// `filter-chain` arguments for one output (SPA JSON).
+fn filter_chain_args(o: &DspOutput) -> String {
+    let nodes: String = BANDS
+        .iter()
+        .zip(o.eq_db)
+        .enumerate()
+        .map(|(i, (b, g))| {
+            format!(
+                "{{ type = builtin name = eq{i} label = {} control = {{ \"Freq\" = {} \"Q\" = {} \"Gain\" = {g} }} }} ",
+                band_label(b.kind),
+                b.freq,
+                b.q
+            )
+        })
+        .collect();
+    let links: String =
+        (1..BANDS.len()).map(|i| format!("{{ output = \"eq{}:Out\" input = \"eq{i}:In\" }} ", i - 1)).collect();
+    let last = BANDS.len() - 1;
+    format!(
+        "{{ node.description = \"Choral Chambers · {key}\" media.name = \"Choral Chambers\" \
+           audio.channels = 2 audio.position = [ FL FR ] \
+           filter.graph = {{ \
+             nodes = [ {nodes}{{ type = builtin name = delay label = delay \
+                         config = {{ \"max-delay\" = {max} }} control = {{ \"Delay (s)\" = {delay} }} }} ] \
+             links = [ {links}{{ output = \"eq{last}:Out\" input = \"delay:In\" }} ] \
+             inputs = [ \"eq0:In\" ] outputs = [ \"delay:Out\" ] }} \
+           capture.props = {{ node.name = \"{key}\" media.class = \"Audio/Sink\" }} \
+           playback.props = {{ node.name = \"{key}.out\" target.object = \"{device}\" \
+                               node.passive = true node.dont-reconnect = true }} }}",
+        key = o.key,
+        device = o.device,
+        max = DELAY_MS.end() / 1000.0 + 0.01,
+        delay = o.delay_ms / 1000.0,
+    )
+}
 
 #[derive(Clone)]
 struct Global {
@@ -77,6 +144,8 @@ pub struct PwBackend {
     /// Running loopbacks by (stream node id, device node.name).
     loops: HashMap<(u32, String), Loopback>,
     next_loop: u32,
+    /// Running DSP outputs by key.
+    dsp: HashMap<String, DspSink>,
     warnings: Vec<String>,
     // Field order is drop order: proxies and listeners before the core,
     // the core before the context, the context before the loop. Loopback
@@ -130,6 +199,7 @@ impl PwBackend {
             want: HashMap::new(),
             loops: HashMap::new(),
             next_loop: 0,
+            dsp: HashMap::new(),
             warnings: Vec::new(),
             metadata: None,
             _reg_listener: reg_listener,
@@ -198,14 +268,10 @@ impl PwBackend {
         g.values().filter(|g| g.class() == Some("Audio/Sink")).cloned().collect()
     }
 
-    /// Apps' playback streams, without the loopbacks this backend made.
+    /// Apps' playback streams, without the nodes this backend made.
     fn streams(&self) -> Vec<Global> {
         let g = self.globals.borrow();
-        g.values()
-            .filter(|g| g.class() == Some("Stream/Output/Audio"))
-            .filter(|g| !g.prop("node.name").is_some_and(|n| n.starts_with(MIRROR_PREFIX)))
-            .cloned()
-            .collect()
+        g.values().filter(|g| g.class() == Some("Stream/Output/Audio") && !is_own(g)).cloned().collect()
     }
 
     fn streams_of(&self, app_key: &str) -> Result<Vec<Global>> {
@@ -228,20 +294,21 @@ impl PwBackend {
 
     /// Set `Props:volume` on each node (bound for the call; the roundtrip flushes it).
     fn set_volume(&self, nodes: &[Global], gain: f32) -> Result<()> {
+        self.set_props(nodes, spa::sys::SPA_PROP_volume, spa::pod::Value::Float(gain.clamp(0.0, 1.0)))
+    }
+
+    /// Set one `Props` property on each node.
+    fn set_props(&self, nodes: &[Global], key: u32, value: spa::pod::Value) -> Result<()> {
         let value = spa::pod::Value::Object(spa::pod::Object {
             type_: spa::sys::SPA_TYPE_OBJECT_Props,
             id: spa::sys::SPA_PARAM_Props,
-            properties: vec![spa::pod::Property {
-                key: spa::sys::SPA_PROP_volume,
-                flags: spa::pod::PropertyFlags::empty(),
-                value: spa::pod::Value::Float(gain.clamp(0.0, 1.0)),
-            }],
+            properties: vec![spa::pod::Property { key, flags: spa::pod::PropertyFlags::empty(), value }],
         });
         let bytes = spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &value)
-            .map_err(|e| anyhow!("building volume pod: {e:?}"))?
+            .map_err(|e| anyhow!("building props pod: {e:?}"))?
             .0
             .into_inner();
-        let pod = spa::pod::Pod::from_bytes(&bytes).ok_or_else(|| anyhow!("invalid volume pod"))?;
+        let pod = spa::pod::Pod::from_bytes(&bytes).ok_or_else(|| anyhow!("invalid props pod"))?;
         // Keep proxies alive until the roundtrip has flushed the calls.
         let mut bound = Vec::new();
         for n in nodes {
@@ -250,6 +317,48 @@ impl PwBackend {
             bound.push(node);
         }
         self.roundtrip()
+    }
+
+    /// Run the loop until a node named `name` exists, up to `timeout`. A filter-chain
+    /// connects on its own, so its nodes show up after our roundtrip.
+    fn wait_for_node(&self, name: &str, timeout: Duration) -> Result<bool> {
+        let until = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < until {
+            self.roundtrip()?;
+            if self.node_named(name).is_some() {
+                return Ok(true);
+            }
+            self.mainloop.loop_().iterate(pw::loop_::Timeout::Finite(Duration::from_millis(20)));
+        }
+        Ok(false)
+    }
+
+    fn node_named(&self, name: &str) -> Option<Global> {
+        self.globals.borrow().values().find(|g| g.type_ == ObjectType::Node && g.prop("node.name") == Some(name)).cloned()
+    }
+
+    /// Send pending settings to DSP sinks whose node is there.
+    fn push_dsp_params(&mut self) -> Result<()> {
+        let pending: Vec<(String, Global, ([f32; 5], f32))> = self
+            .dsp
+            .iter()
+            .filter(|(_, s)| s.applied != Some(s.want))
+            .filter_map(|(k, s)| Some((k.clone(), self.node_named(k)?, s.want)))
+            .collect();
+        for (key, node, (eq, delay)) in pending {
+            let mut params = Vec::new();
+            for (i, g) in eq.iter().enumerate() {
+                params.push(spa::pod::Value::String(format!("eq{i}:Gain")));
+                params.push(spa::pod::Value::Float(*g));
+            }
+            params.push(spa::pod::Value::String("delay:Delay (s)".into()));
+            params.push(spa::pod::Value::Float(delay / 1000.0));
+            self.set_props(&[node], spa::sys::SPA_PROP_params, spa::pod::Value::Struct(params))?;
+            if let Some(s) = self.dsp.get_mut(&key) {
+                s.applied = Some((eq, delay));
+            }
+        }
+        Ok(())
     }
 
     /// Make the running loopbacks match `want` for the streams playing now.
@@ -345,9 +454,14 @@ impl PwBackend {
 
 impl Drop for PwBackend {
     fn drop(&mut self) {
+        // Mirrors first: they may play into a DSP sink.
         for (_, l) in self.loops.drain() {
             // SAFETY: each module is destroyed exactly once, before the context.
             unsafe { pw::sys::pw_impl_module_destroy(l.module.as_ptr()) };
+        }
+        for (_, s) in self.dsp.drain() {
+            // SAFETY: as above.
+            unsafe { pw::sys::pw_impl_module_destroy(s.module.as_ptr()) };
         }
     }
 }
@@ -367,6 +481,7 @@ impl AudioBackend for PwBackend {
         Ok(self
             .sinks()
             .into_iter()
+            .filter(|g| !is_own(g))
             .filter_map(|g| {
                 let id = g.prop("node.name")?.to_owned();
                 let name = g
@@ -381,6 +496,7 @@ impl AudioBackend for PwBackend {
 
     fn apps(&mut self) -> Result<Vec<App>> {
         self.roundtrip()?;
+        self.push_dsp_params()?;
         self.reconcile_mirrors()?;
         let globals = self.globals.borrow();
         // stream node id -> sink node.name, via links.
@@ -460,6 +576,59 @@ impl AudioBackend for PwBackend {
             self.want.insert(app_key.to_owned(), mirrors.to_vec());
         }
         self.roundtrip()?;
+        self.reconcile_mirrors()
+    }
+
+    fn set_dsp(&mut self, outputs: &[DspOutput]) -> Result<()> {
+        let outputs: Vec<DspOutput> = outputs.iter().cloned().map(DspOutput::clamped).collect();
+        // Gone, or now on another device: rebuild (the playback target is fixed at load).
+        let stale: Vec<String> = self
+            .dsp
+            .iter()
+            .filter(|(k, s)| !outputs.iter().any(|o| &o.key == *k && o.device == s.device))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in stale {
+            if let Some(s) = self.dsp.remove(&k) {
+                // SAFETY: loaded by pw_context_load_module on this thread and destroyed once.
+                unsafe { pw::sys::pw_impl_module_destroy(s.module.as_ptr()) };
+            }
+        }
+        let mut created = Vec::new();
+        for o in &outputs {
+            let want = (o.eq_db, o.delay_ms);
+            if let Some(s) = self.dsp.get_mut(&o.key) {
+                s.want = want;
+                continue;
+            }
+            if !o.key.starts_with(OWN_PREFIX) {
+                bail!("DSP output key {:?} must start with {OWN_PREFIX:?}", o.key);
+            }
+            let module = CString::new("libpipewire-module-filter-chain").expect("no NUL");
+            let args = CString::new(filter_chain_args(o)).map_err(|_| anyhow!("device name with a NUL byte"))?;
+            // SAFETY: the context outlives the module (destroyed here or in Drop).
+            let raw = unsafe {
+                pw::sys::pw_context_load_module(
+                    self.context.as_raw_ptr(),
+                    module.as_ptr(),
+                    args.as_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            let module = NonNull::new(raw).ok_or_else(|| {
+                anyhow!("o PipeWire recusou o equalizador da saída (filter-chain); falta o plugin builtin?")
+            })?;
+            // Its initial settings came in the arguments.
+            self.dsp.insert(o.key.clone(), DspSink { module, device: o.device.clone(), applied: Some(want), want });
+            created.push(o.key.clone());
+        }
+        // Let the new sinks appear before anything routes to them.
+        for key in created {
+            if !self.wait_for_node(&key, Duration::from_secs(3))? {
+                self.warnings.push(format!("O equalizador da saída ({key}) não apareceu no PipeWire."));
+            }
+        }
+        self.push_dsp_params()?;
         self.reconcile_mirrors()
     }
 

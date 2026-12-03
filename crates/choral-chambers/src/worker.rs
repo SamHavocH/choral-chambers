@@ -56,6 +56,7 @@ fn run(rx: Receiver<Cmd>, ui: AppHandle<State>) {
                 Cmd::Route { app, device } => audio.route(app, device.as_deref()),
                 Cmd::Gain { app, gain } => audio.set_gain(app, *gain),
                 Cmd::Mirrors { app, mirrors } => audio.set_mirrors(app, mirrors),
+                Cmd::Dsp(outputs) => audio.set_dsp(outputs),
             };
             // An app that stopped between snapshot and command is not an error worth showing.
             if let Err(e) = r {
@@ -81,18 +82,22 @@ fn run(rx: Receiver<Cmd>, ui: AppHandle<State>) {
     }
 }
 
-/// Slider drags send a gain (or an app's echoes) per frame: keep only each app's
-/// last one of each, in order.
+/// Slider drags send a gain (or an app's echoes, or the outputs' processing) per
+/// frame: keep only the last of each, in order. The processing goes first, so the
+/// routes and echoes that name it find it there.
 fn coalesce(batch: Vec<Cmd>) -> Vec<Cmd> {
     let mut out: Vec<Cmd> = Vec::with_capacity(batch.len());
     for cmd in batch {
         match &cmd {
             Cmd::Gain { app, .. } => out.retain(|c| !matches!(c, Cmd::Gain { app: a, .. } if a == app)),
             Cmd::Mirrors { app, .. } => out.retain(|c| !matches!(c, Cmd::Mirrors { app: a, .. } if a == app)),
+            Cmd::Dsp(_) => out.retain(|c| !matches!(c, Cmd::Dsp(_))),
             Cmd::Route { .. } => {}
         }
         out.push(cmd);
     }
+    // Stable: everything else keeps its order.
+    out.sort_by_key(|c| !matches!(c, Cmd::Dsp(_)));
     out
 }
 
@@ -108,5 +113,19 @@ mod tests {
         let m = |a: &str, v: f32| Cmd::Mirrors { app: a.into(), mirrors: vec![Mirror { device: "d".into(), gain: v }] };
         let out = coalesce(vec![g("a", 0.1), m("a", 0.1), r("a"), g("b", 0.2), g("a", 0.3), m("a", 0.5), g("a", 0.4)]);
         assert_eq!(out, vec![r("a"), g("b", 0.2), m("a", 0.5), g("a", 0.4)]);
+    }
+
+    #[test]
+    fn coalesce_runs_only_the_last_processing_and_runs_it_first() {
+        let r = |a: &str| Cmd::Route { app: a.into(), device: None };
+        let d = |ms: f32| {
+            Cmd::Dsp(vec![chambers_audio::DspOutput {
+                key: "k".into(),
+                device: "d".into(),
+                eq_db: [0.0; 5],
+                delay_ms: ms,
+            }])
+        };
+        assert_eq!(coalesce(vec![d(1.0), r("a"), d(2.0), r("b")]), vec![d(2.0), r("a"), r("b")]);
     }
 }

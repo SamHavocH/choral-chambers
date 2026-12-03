@@ -25,6 +25,9 @@ Feito em Rust, com a interface em [Rune](https://github.com/anomalyco/rune).
   headset. A cópia aparece com a marca *eco* e segue o volume da saída dela.
 - **Volume por saída:** o slider ajusta todos os apps daquela saída, sem mexer
   no volume do dispositivo nem nos apps de fora dela.
+- **Equalizador e atraso por saída:** 5 bandas (80 Hz a 10 kHz, ±12 dB) e um
+  atraso de até 500 ms. O atraso alinha saídas fora de sincronia, como um
+  headset Bluetooth que chega depois das caixas.
 - **Memória:** saídas, volumes e quais apps vão para cada uma são salvos e
   reaplicados quando o app volta a tocar.
 - **Menu de clique direito** em cada app, que liga e desliga cada saída
@@ -34,6 +37,8 @@ Feito em Rust, com a interface em [Rune](https://github.com/anomalyco/rune).
 ![Arrastando o Firefox para a Saída II](docs/dragging.png)
 
 ![Ctrl + arrastar: o Spotify ganha um eco na Saída I](docs/echoing.png)
+
+![Equalizador e atraso da Saída I abertos](docs/tuning.png)
 
 ## Download
 
@@ -91,6 +96,29 @@ tirar a saída principal, o primeiro eco vira a principal.
 Remover uma saída (o **×** no canto) tira os apps dela; um app que só tocava
 ali volta à saída padrão.
 
+### Equalizador e atraso
+
+Clique em **Equalizador e atraso**, logo abaixo do volume de uma saída, para
+abrir o painel dela:
+
+- **5 bandas** (80 Hz, 250 Hz, 1 kHz, 4 kHz e 10 kHz), de −12 a +12 dB, em passos
+  de 0,5 dB. As pontas são *shelves* (graves e agudos), e as do meio são picos.
+- **Atraso** de 0 a 500 ms, em passos de 1 ms. As setas do teclado ajustam de
+  1 em 1 com o slider focado.
+- **Zerar** volta ao som original.
+
+Quando algo está ativo, a linha mostra o resumo em dourado ("EQ · atraso
+120 ms").
+
+**Para sincronizar duas saídas** (o mesmo app no monitor e num headset
+Bluetooth, por exemplo), descubra qual delas toca **antes** e aumente o atraso
+*dela* até as duas soarem juntas. O Bluetooth costuma chegar 150 a 300 ms depois.
+
+No **Windows**, o equalizador e o atraso valem só para os **ecos** daquela
+saída: colocar processamento no caminho do próprio app exigiria um driver de
+áudio virtual. Para sincronizar no Windows, faça da saída mais lenta a
+principal e deixe a mais rápida como eco, com o atraso nela.
+
 Se o dispositivo de uma saída for desconectado (um fone Bluetooth, por
 exemplo), a saída mostra *Dispositivo desconectado*. Os apps dela voltam ao
 dispositivo assim que ele reaparece.
@@ -131,10 +159,13 @@ O modelo é o mesmo nos dois sistemas:
 | Rotear | `IAudioPolicyConfig` (API não documentada, a mesma de *Volume do app e preferências de dispositivo*) | metadata `target.object` (o que `pactl move-sink-input` faz) |
 | Volume | `ISimpleAudioVolume` em cada sessão | `Props:volume` do nó do fluxo |
 | Eco | captura de loopback do processo (WASAPI), tocada no outro dispositivo com ganho próprio | um `libpipewire-module-loopback` por fluxo, que captura o fluxo do app e toca no outro dispositivo; o ganho é o `Props:volume` do nó de reprodução |
+| EQ e atraso | biquads e linha de atraso em Rust (`chambers-audio/src/dsp.rs`) dentro da thread do eco | um `libpipewire-module-filter-chain` por saída: um sink virtual `choral-chambers.lane.<n>` com os biquads e o `delay` embutidos do PipeWire, que toca no dispositivo; apps e ecos da saída vão para ele, e os sliders mudam os controles ao vivo |
 
 No Linux, o volume da saída usa `Props:volume`, que se multiplica com o volume
-por canal do pavucontrol em vez de brigar com ele. Os ecos rodam dentro do
-Choral Chambers: fechando o app, eles param (as rotas principais continuam).
+por canal do pavucontrol em vez de brigar com ele. Os ecos e o equalizador
+rodam dentro do Choral Chambers: fechando o app, eles param. Os apps de uma
+saída com equalizador voltam ao dispositivo padrão até o Choral Chambers abrir
+de novo.
 
 ### Limitações conhecidas
 
@@ -144,7 +175,12 @@ Choral Chambers: fechando o app, eles param (as rotas principais continuam).
 - **Alguns apps só trocam de dispositivo quando reiniciam o áudio**, como certos
   jogos. Navegadores, Discord e Spotify costumam trocar na hora.
 - **Só reprodução:** microfones e entradas não entram.
-- **Ecos param quando o Choral Chambers fecha**, porque são feitos por ele.
+- **Ecos, equalizador e atraso param quando o Choral Chambers fecha**, porque
+  são feitos por ele.
+- **Equalizador e atraso no Windows** valem só para os ecos (veja
+  [Equalizador e atraso](#equalizador-e-atraso)). Não há compensação automática
+  de volume: um reforço grande em várias bandas pode saturar, então prefira
+  cortar o que sobra a reforçar o que falta.
 - **Ecos no Windows** precisam do Windows 10 2004 ou mais novo, ainda não foram
   testados em máquina real e têm uma pequena latência (até ~100 ms) em relação à
   saída principal. A captura pega a árvore de processos do app; se o volume da
@@ -165,6 +201,7 @@ chambers route 0 2             # pelo número da lista
 chambers gain spotify 40       # ganho do app em 40%
 chambers reset spotify         # devolve à saída padrão
 chambers mirror spotify fone --percent 60   # eco: também toca no fone, a 60%, enquanto o comando roda
+chambers dsp spotify caixas --eq 3,0,-2,0,4 --delay 120   # EQ (5 bandas em dB) e atraso, enquanto o comando roda
 ```
 
 ## Compilar
